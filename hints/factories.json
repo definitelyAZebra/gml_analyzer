@@ -1,0 +1,18 @@
+[
+  {
+    "Function": "instance_create",
+    "ObjectParam": 2
+  },
+  {
+    "Function": "instance_create_depth",
+    "ObjectParam": 3
+  },
+  {
+    "Function": "instance_create_layer",
+    "ObjectParam": 3
+  },
+  {
+    "Function": "scr_guiCreateInteractive",
+    "ObjectParam": 1
+  }
+]

@@ -1,0 +1,37 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="FSharp.SystemTextJson" Version="1.*" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="UndertaleModLib">
+      <HintPath>vendor\UTMT_CLI\UndertaleModLib.dll</HintPath>
+    </Reference>
+    <ProjectReference Include="vendor\Underanalyzer\Underanalyzer\Underanalyzer.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="Types.fs" />
+    <Compile Include="EventAlgebra.fs" />
+    <Compile Include="Extract.fs" />
+    <Compile Include="Analysis.fs" />
+    <Compile Include="Fmt.fs" />
+    <Compile Include="AccessView.fs" />
+    <Compile Include="Primitives.fs" />
+    <Compile Include="Query.fs" />
+    <Compile Include="QueryEvents.fs" />
+    <Compile Include="QueryProtocol.fs" />
+    <Compile Include="QueryDiff.fs" />
+    <Compile Include="QueryHybrid.fs" />
+    <Compile Include="Report.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,22 @@
+[
+  {
+    "Accessor": "scr_item_get_asset",
+    "Initializer": "scr_items_asset_init",
+    "BackingStore": "global.weapons_asset_data",
+    "KeyParam": 0,
+    "LookupParam": 1,
+    "Entries": {
+      "inv_sprite":        "scr_weapon_id(\"s_inv_\", {0})",
+      "char_sprite":       "scr_weapon_id(\"s_char_\", {0})",
+      "char_upper_sprite": "scr_weapon_id(\"s_char_upper_\", {0})",
+      "charleft_sprite":   "scr_weapon_id(\"s_charleft_\", {0})",
+      "char3_sprite":      "scr_weapon_id(\"s_char3_\", {0})",
+      "char3_upper_sprite":"scr_weapon_id(\"s_char3_upper_\", {0})",
+      "loot_sprite":       "scr_weapon_id(\"s_loot_\", {0})",
+      "corpse_sprite":     "scr_weapon_id(\"s_corpse_\", {0})",
+      "equipped_sprite":   "__asset_get_index(sprite_get_name(s_inv_{0}) + \"_equipped\")",
+      "pickup_sound":      "__asset_get_index(\"snd_pick_\" + snd_name({0}))",
+      "drop_gui_sound":    "__asset_get_index(\"snd_drop_\" + snd_name({0}))"
+    }
+  }
+]

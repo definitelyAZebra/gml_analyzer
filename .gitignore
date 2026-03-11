@@ -1,0 +1,18 @@
+# Build outputs
+bin/
+obj/
+
+# IDE
+.vs/
+*.user
+*.suo
+
+# Analyzer outputs (large / generated)
+output/
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Vendor binaries (tracked explicitly, not via glob)
+# vendor/UTMT_CLI/*.dll is tracked
