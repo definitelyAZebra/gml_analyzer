@@ -404,7 +404,7 @@ Alarm_0:data["Name"]       # 带事件前缀 + ds_map key
 导致从其他事件（如 Other_10 → `scr_weapon_generation`）发起的脚本链中的 ds_map 写入被遗漏，
 hybrid-verify 报告大量 `(unknown source)` 的 missing fields。
 
-**修复**: 扩展 `collectObjectWrites` 对**所有事件**执行完整的脚本调用链 BFS — 
+**修复**: 扩展 `collectObjectWrites` 对**所有事件**执行完整的脚本调用链 BFS —
 与 `collectObjectWriteDetails` 保持一致。
 
 **效果** (以 `hybrid-verify o_inv_consum o_inv_slot` 为例):
