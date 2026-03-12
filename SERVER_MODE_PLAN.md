@@ -458,12 +458,19 @@ Server 模式下 `printExpr` 可直接删除（~100 行），按需调用 `ASTPr
 - [ ] With-block: instance_create 参数自动解析 (降低 factoryHints 依赖)
 - [ ] 验证：hybrid-verify 对比旧结果，确认 Match 率提升
 
-### M3: 删旧代码 (Phase 3)
-- [ ] 删除 `extract` 命令 + `serializeIR` / `deserializeIR` / `loadCtx` / `IRDto` / `CodeIR`
-- [ ] 删除 `walkAST` 完整版 + `Accumulator` 完整版 + `printExpr`
-- [ ] 删除 `AssetResolver` + GML dump 基础设施 + `DataWinHash`
-- [ ] `VarAccessSlim` → `VarAccess` 重命名，`CodeEntrySlim` → `CodeEntryIR`
-- [ ] 验证：编译通过，全命令测试
+### M3: 删旧代码 (Phase 3) — ✅ `bd07122`
+
+> M1 选择了 full walk 方案，因此 M3 的清理目标与原计划不同：
+> - 保留 `walkAST` / `Accumulator` / `printExpr` / `AssetResolver`（serverInit 仍在使用）
+> - 删除 slim 类型和 slim walker（M1 后的死代码）
+> - 删除批量 CLI 基础设施
+
+- [x] 删除 Program.fs 批量 CLI：`extract` 命令、`serializeIR`/`deserializeIR`/`loadCtx`/`IRDto`、`cmdExtract`、`loadRegistryHints`/`loadFactoryHints`、`runQuery`/`parseCommonArgs`/`requireObject`/`writeOutput`/`QueryError`、13 个批量命令分支
+- [x] 删除 Types.fs 死代码：`VarAccessSlim`、`CodeEntrySlim`、`SlimIR`、`toVarAccess`/`toCodeEntryIR`/`toCodeIR`
+- [x] 删除 Extract.fs 死代码：`AccumulatorSlim` + `walkASTSlim`（~360 行）
+- [x] 删除 Analysis.fs 死代码：`buildFromSlim`
+- [x] 验证：编译通过（TreatWarningsAsErrors），`ping`/`query` 命令测试通过
+- 净删除：**-866 行**，Program.fs 从 ~500 行缩减到 ~40 行
 
 ### M4: 高级增强 (可选，按需)
 - [ ] Provenance 自动推断（消除 registry hints）
