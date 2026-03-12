@@ -2,215 +2,38 @@
 
 ## 背景
 
-当前架构：`extract` 一次性跑完 (~3min) → 200MB `code_ir.json` → 每次 `query` 反序列化 (~15s)。
+常驻进程保持反编译 AST 存活，解锁 AST 级分析（ExprClassify、AstCompare）——
+这是原始驱动力（HYBRID_ANALYSIS_REVIEW G13/G14），速度提升是附带收益。
 
-核心问题不只是慢——是 `printExpr` 在遍历时把 AST 压扁成字符串，语义结构不可逆丢失。
+**当前状态**: `server data.win` 启动 (~8s, 620 MB)，14 个 REPL 命令，毫秒级查询。
 
-目标：`server data.win` 启动一次 (~8s, 620 MB)，之后每次查询毫秒级。
+---
 
+## 一、待完成的简化
 
-## 一、连锁简化全景
+> §1-8 原始分析见 git 历史。以下仅列**未完成项**及其当前状态。
 
-保留活的 `UndertaleData` + AST 缓存，以下东西全部消失：
+| # | 简化 | 状态 | 归入 |
+|---|------|------|------|
+| 2 | 消除 Extract 双遍反编译 (FieldDecl 串行 + 并行 walkAST 各自反编译) | ⏳ | M1.5a |
+| 3 | printExpr 从"必调"降为"按需" (8/11 处可删) | ⏳ | M1.5b |
+| 4 | VarAccess 瘦身 (删 WrittenExpr/ReadContext/ConditionContext, 加 WrittenAst) | 🔲 | M1.5b |
+| 5 | FieldDecl 提取变懒 (并行遍历中顺手调 extractFields) | ⏳ | M1.5a |
+| 7 | AssetResolver 推迟到按需查询时构建 | ⏳ | M1.5b |
+| 8 | CodeIR 类型打散到 ServerData, 删死字段 DataWinHash/ObjectIndex | ⏳ | M1.5a |
 
-### 1. 序列化层消失
+已完成: ✅ §1 序列化层 (M3), ✅ §6 GML dump 按需化 (M3)
 
-| 删除目标 | 说明 |
-|----------|------|
-| `code_ir.json` | 200 MB JSON 文件本身 |
-| `CodeIR` 类型 | 纯序列化容器，包装 Objects/CodeEntries/FieldDecls/ObjectCodeMaps |
-| `IRDto` 类型 | JSON 反序列化 DTO |
-| `serializeIR()` | 序列化函数 |
-| `deserializeIR()` | 反序列化函数 |
-| `DataWinHash` | 缓存失效标记——没有缓存就不需要 |
-| `ObjectIndex: Map<string,int>` | 从 ObjectInfo list 重建的冗余索引——活数据直接查 |
-| `loadCtx()` | "从 JSON 加载 → buildContext" 流水线 |
-| `extract` CLI 命令 | 不再需要作为独立步骤 |
+---
 
-### 2. Extract 双遍反编译合并为一遍
+## 二、原有实施 Phases (已归档)
 
-当前 `extractFromDataWin` 反编译 **两次**：
-1. 第一遍：遍历所有对象的 Create/PreCreate 事件 → 提取 FieldDecl
-2. 第二遍：`Parallel.ForEach` 全部 code entries → walkAST
-
-AST 缓存让第一遍消失：FieldDecl 从缓存的 AST 中提取，不需要单独反编译。
-
-### 3. printExpr 从"必调"降为"按需工具"
-
-当前 `walkAST` 中 `printExpr` 被调用 **11 处**：
-
-| 调用位置 | 产出字段 | 处理方式 |
-|----------|----------|----------|
-| AssignNode RHS | `WrittenExpr` | 删——按需从 AST 重算 |
-| AssignNode RHS | `ReadContext`（通过 PatchReadsContext） | 删 |
-| IfNode condition | `ConditionContext`（通过 PushCondition） | 删 |
-| WhileLoop/DoUntil/Repeat/For condition | `ReadContext`（通过 PatchReadsContext） | 删 |
-| FunctionCallNode args | `ReadContext`（通过 PatchReadsContext） | 删 |
-| ReturnNode value | `ReturnExprs` | 删 |
-| WithLoopNode fallback | `WithBlock.TargetName`（UnresolvedExpr） | 保留——量少 |
-| event_perform args | `EventPerform.EventType/Subtype` | 保留——printEventArg 很轻 |
-| variable_instance_set value | `WrittenExpr` | 删 |
-| DS mutation context | `WrittenExpr`（`"via ds_map_set(...)"` | 删 |
-| extractFields default value | `FieldDecl.DefaultValue` | 按需——FieldDecl 本身变懒 |
-
-**净效果**：薄遍历跳过 8/11 处 printExpr。Accumulator 3 个 Patch 方法删 2 个（PatchLastWriteExpr、PatchReadsContext），保留 PatchDsMapKey。
-
-### 4. VarAccess 瘦身
-
-```
-当前 VarAccess (9 字段):
-  Field, IsWrite, Kind, TargetObj, IsInstanceTarget,
-  WrittenExpr, ReadContext, DsMapKey, ConditionContext, SourceLine
-
-Server VarAccess (6 字段):
-  Field, IsWrite, Kind, TargetObj, IsInstanceTarget,
-  DsMapKey, SourceLine
-```
-
-删掉的 3 个 `string option` 字段（WrittenExpr, ReadContext, ConditionContext）是 IR 体积的主要来源。
-
-### 5. FieldDecl 提取变懒
-
-当前：启动时预提取全部对象的 FieldDecl（~5000+ 条）。
-Server：按需提取——`query o_inv_slot` 时才从 AST 缓存提取该继承链的 FieldDecl。
-
-这消除了 `extractFromDataWin` 中第一遍反编译循环（~30 行）和全局 `allFields` 字典。
-
-### 6. GML 源码 dump 变为按需命令
-
-当前：`--dump-gml` 标志在 extract 时一次性导出全部 31828 个 .gml 文件 + manifest + error log。
-Server：`dump <entry_name>` 命令按需从 AST 缓存 print 单个条目。
-
-这消除 extractFromDataWin 中 ~70 行的 dump 基础设施（manifest、errors、Failed 目录等）。
-
-### 7. AssetResolver 构建时机
-
-当前：在 extractFromDataWin 中构建给 walkAST 用（因为 printExpr 在遍历中被调用）。
-Server：薄遍历不调 printExpr → AssetResolver 推迟到按需查询时构建。实际只构建一次缓存住即可。
-
-### 8. AnalysisContext.IR 字段消失
-
-当前 `AnalysisContext` 持有 `IR: CodeIR` 引用，Query 代码通过 `ctx.IR.FieldDecls`、`ctx.IR.ObjectCodeMaps` 等访问原始数据。
-
-Server 模式下 `CodeIR` 不存在。这些数据来源变为：
-- `ctx.IR.FieldDecls` → 按需从 AST 缓存提取（Phase 1.5）
-- `ctx.IR.ObjectCodeMaps` → 从活的 UndertaleData 直接查询
-- `ctx.IR.CodeEntries` → 从薄遍历结果
-- `ctx.IR.Objects` → 从活的 UndertaleData
+原始 Phase 0-3 的详细设计见 git `cf83041`。
+实际路径与原计划不同（M1 选择了 full walkAST 而非薄遍历），
+导致 Phase 1/1.5/2 的设计文档已过时。当前以 Roadmap 为准。
 
 
-## 二、实施 Phases
-
-### Phase 0: 启动 + AST 缓存
-
-**目标**：让 `server data.win` 能启动并响应现有查询。
-
-**新文件**：
-- `Server.fs` — stdin REPL 循环 + 命令路由（~100 行）
-
-**改动**：
-- `Program.fs` — 新增 `server` 命令分支
-- `Extract.fs` — 新增 `serverInit` 函数：
-  1. 加载 data.win
-  2. 并行反编译 → AST 缓存 `Dictionary<string, IBaseASTNode>`
-  3. 从 AST 缓存提取 FieldDecl（复用 extractFields）
-  4. 构建对象层级、ObjectCodeMap
-  5. walkASTSlim → CodeEntrySlim list
-  6. Analysis.build → AnalysisContext
-
-**此阶段 Query*.fs 不改**——给 AnalysisContext 填入兼容数据即可。
-
-### Phase 1: 薄遍历
-
-**目标**：walkASTSlim + VarAccessSlim，去掉所有字符串计算。
-
-**改动**：
-- `Types.fs`：
-  - 新增 `VarAccessSlim`（6 字段）
-  - 新增 `CodeEntrySlim`（用 VarAccessSlim，无 ReturnExprs）
-- `Extract.fs`：
-  - 新增 `AccumulatorSlim`（无 PatchLastWriteExpr/PatchReadsContext，保留 PatchDsMapKey）
-  - 新增 `walkASTSlim`（从 walkAST 克隆，删掉 8 处 printExpr 调用）
-- `Analysis.fs`：
-  - `buildFromSlim(entries: CodeEntrySlim list, ...)` 从薄数据构建索引
-
-### Phase 1.5: FieldDecl 按需化
-
-**目标**：FieldDecl 不再全局预提取。
-
-**改动**：
-- `Extract.fs`：新增 `extractFieldsForObject(astCache, objName)` 从缓存的 AST 按需提取
-- `Query.fs` / `Primitives.fs`：`ctx.IR.FieldDecls` 的访问点改为按需获取
-
-### Phase 2: 按需 AST 查询
-
-**目标**：新能力——直接操作 AST。
-
-**新文件**：
-- `AstQuery.fs` — 按需从 AST cache 提取表达式（~80 行）
-  - `getWrittenExpr(astCache, entryName, fieldName, line) → string option`
-  - `getReadContext(astCache, entryName, fieldName, line) → string option`
-  - `getReturnExprs(astCache, entryName) → string list`
-- `ExprClassify.fs` — 表达式静态性分类（~150 行）
-  - `classifyExpr(node) → Constant | Asset | DsLookup | Computed`
-
-**Query*.fs 适配**：把 `va.WrittenExpr` 替换为 `AstQuery.getWrittenExpr(...)` 调用。
-
-### Phase 3: 删除旧代码
-
-**删除清单**：
-
-| 目标 | 文件 | 大约行数 |
-|------|------|---------|
-| `CodeIR` 类型 | Types.fs | -15 |
-| `IRDto` 类型 | Program.fs | -8 |
-| `serializeIR` / `deserializeIR` | Program.fs | -30 |
-| `loadCtx` | Program.fs | -20 |
-| `extract` 命令分支 | Program.fs | -30 |
-| `DataWinHash` 计算 | Extract.fs | -10 |
-| `VarAccess` 完整版 | Types.fs | -5 (重命名 Slim → VarAccess) |
-| `CodeEntryIR` 完整版 | Types.fs | -5 |
-| `walkAST` 完整版 | Extract.fs | -450 |
-| `Accumulator` 完整版 | Extract.fs | -80 |
-| `extractFromDataWin` | Extract.fs | -200 |
-| GML dump 基础设施 | Extract.fs | -70 |
-| 全局 FieldDecl 预提取 | Extract.fs | -30 |
-
-**净变化**：删 ~950 行，新增 ~450 行。代码量净减 ~500 行。
-
-
-## 三、文件变更总览
-
-| 文件 | Phase | 动作 |
-|------|-------|------|
-| **Server.fs** | 0 | 新建：REPL + 命令路由 |
-| **AstQuery.fs** | 2 | 新建：按需表达式提取 |
-| **ExprClassify.fs** | 2 | 新建：表达式分类 |
-| **Types.fs** | 1→3 | 新增 Slim 类型 → 最终删旧类型 |
-| **Extract.fs** | 0→3 | serverInit + walkASTSlim → 最终删旧路径 |
-| **Analysis.fs** | 1 | buildFromSlim 适配 |
-| **Program.fs** | 0→3 | 新增 server → 最终删 extract/loadCtx |
-| **Query.fs** | 2 | WrittenExpr → AstQuery 按需 |
-| **QueryHybrid.fs** | 2 | WrittenExpr/ConditionContext → AstQuery |
-| **QueryDiff.fs** | 2 | WrittenExpr → AstQuery |
-| **Report.fs** | 2 | WrittenExpr/ReadContext → AstQuery |
-| **Fmt.fs** | 2 | ScriptReturnIndex → AstQuery |
-| **Primitives.fs** | 1.5 | FieldDecls 访问方式 |
-| **.fsproj** | 0 | 新增 Compile 条目 |
-
-
-## 四、实施顺序
-
-```
-Phase 0 ──→ Phase 1 ──→ Phase 1.5 ──→ Phase 2 ──→ Phase 3
-骨架启动     薄遍历       FieldDecl     AST查询      删旧代码
-                          按需化
-```
-
-Phase 0+1 可以合并做。每个 Phase 结束后可独立运行测试验证。
-
-
-## 五、现有分析的增强
+## 三、现有分析的增强
 
 活 AST 不只是"一样的功能更快"——它解锁了之前根本做不到或严重降级的分析。
 
@@ -328,6 +151,11 @@ WrittenExpr = "scr_item_get_asset(\"sword\", 3)"
 
 ### 增强优先级
 
+> **[审查]** AstQuery shim 可能是走弯路。更简单的做法：walkAST 中给 VarAccess
+> 新增 `WrittenAst: IExpressionNode option` 字段，直接保留 AST 节点引用。
+> 指针 8 字节，节点已在 AstCache 中，不增加实际内存。
+> ExprClassify 和 AST 比较都变成对 `WrittenAst` 的直接操作，无需反向查找。
+
 | # | 增强 | 影响范围 | 难度 | 依赖 |
 |---|------|----------|------|------|
 | 1 | 表达式静态性分类 | P11 核心 | 中 | Phase 2 |
@@ -340,7 +168,7 @@ WrittenExpr = "scr_item_get_asset(\"sword\", 3)"
 | 8 | FieldDecl 类型比较 | diff 准确率 | 低 | Phase 2 |
 
 
-## 六、利用活数据替代自建结构
+## 四、利用活数据替代自建结构
 
 保留活的 `UndertaleData` + `GlobalDecompileContext` 后，以下自建结构和功能可被原生 API 替代：
 
@@ -412,7 +240,7 @@ Server 模式下 `printExpr` 可直接删除（~100 行），按需调用 `ASTPr
 
 | 结构 | 原因 |
 |------|------|
-| `VarAccess` / `VarAccessSlim` | 实例变量读写追踪 + 上下文（UTMT 完全没有） |
+| `VarAccess` | 实例变量读写追踪 + 上下文（UTMT 完全没有） |
 | `WithBlock` + 5 种解析策略 | with() 目标静态解析（UTMT 不做） |
 | `ScriptCall` + IsUserScript | 调用图 + 用户/内置区分（UTMT 不做） |
 | `EventPerform` / `EventPerformObject` | 事件调度追踪（UTMT 不做） |
@@ -420,60 +248,110 @@ Server 模式下 `printExpr` 可直接删除（~100 行），按需调用 `ASTPr
 | `AnalysisContext` 全部 16+ 索引 | 交叉引用分析（UTMT 不做） |
 | `EventAlgebra.eventName()` | 事件类型/子类型 → 人类可读名称（UTMT 不提供） |
 | `dsMutators` / `dsKeyedOps` / `dsTraversalOps` | DS 数据结构语义追踪（UTMT 不做） |
-| `walkAST` / `walkASTSlim` | 语义感知的 AST 遍历（UTMT 只有 EnumerateChildren） |
+| `walkAST` | 语义感知的 AST 遍历（UTMT 只有 EnumerateChildren） |
 
 
-## 七、不做
+## 五、不做
 
 - ❌ 不序列化 AST 到磁盘（270 MB 内存完全可接受）
 - ❌ 不做增量更新（data.win 只在游戏更新时变化，重启 server 即可）
+- ❌ 不做 AST term rewriting / program slicing (HYBRID_ANALYSIS_REVIEW G14) — **当前阶段**
+  — 当前处于 duct-tape 实现 → 形式化分析 的渐进路径上：
+    已有手工实现作为 baseline，逐步引入自动化分析缩小 gap
+  — M2 (ExprClassify + AstCompare) 是下一个形式化台阶
+  — G14 是更远的台阶：当 M2 的分类/比较能力证明了 AST 操作的可行性后，
+    term rewriting 和 program slicing 才有足够的基础设施支撑
+  — 不列入当前 Roadmap，但属于长期方向
 
 
 ## Roadmap
 
-### M0: Server 骨架 + 薄遍历 (Phase 0+1 合并) ✅ `6cebc4a`
-- [x] `ServerData` 类型：持有 SlimIR + AST 缓存 + GlobalDecompileContext + CodeByName
-- [x] `Extract.fs`: `serverInit` 函数 — 一遍反编译 → AST 缓存 + 对象层级 + ObjectCodeMap + FieldDecl
-- [x] `Extract.fs`: `walkASTSlim` + `AccumulatorSlim` — 删掉 printExpr / PatchLastWriteExpr / PatchReadsContext
-- [x] `Types.fs`: `VarAccessSlim` (6 字段) + `CodeEntrySlim` + `SlimIR` + uplift helpers
-- [x] `Analysis.fs`: `buildFromSlim` — uplift SlimIR→CodeIR 后调用现有 build
-- [x] `Server.fs`: stdin REPL — 命令路由 + `---END---` 哨兵 + ping/help/quit
-- [x] `Program.fs`: `server <data.win>` 入口
-- [x] 验证：server 模式 ~13s 启动，26k ASTs 缓存，`query o_inv_slot --summary` 输出正确
+### 已完成
 
-### M1: Query 适配 + printExpr 替代 (Phase 1.5+2 部分) ✅ (简化方案)
-- [x] `serverInit` 改用完整 `walkAST` + `Accumulator`，产出 `CodeIR`（含全部表达式字段）
-- [x] `ServerData.IR` 类型从 `SlimIR` → `CodeIR`，`Server.fs` 用 `Analysis.build` 直接构建
-- [x] 验证：`field-writes DurDecrease` 显示 `← 1 / ← 0.6 / ← 0.3`；`hybrid-verify` Coverage 正确
-- [x] 全部 13 个命令在 server 模式下输出与 batch 模式一致
-- [ ] _(M2 推迟)_ `printExpr` → ASTPrinter.Print 替代
-- [ ] _(M2 推迟)_ AssetResolver → IGameContext.GetAssetName 替代
-- [ ] _(M2 推迟)_ AstQuery.fs: 按需 `getWrittenExpr` / `getReadContext` / `getReturnExprs`
+| Milestone | Commit | 交付 |
+|-----------|--------|------|
+| **M0** | `6cebc4a` | Server 骨架 + AST 缓存，`server data.win` 启动 |
+| **M1** | `2e03c27` | Full walkAST in serverInit，14 命令 output parity |
+| **M3** | `bd07122` | 删 batch CLI + slim types (-1160 行)，server-only 入口 |
 
-### M2: 分析增强 (Phase 2 余下 + 第五节增强)
-- [ ] `ExprClassify.fs`: 表达式静态性分类 (Constant/Asset/Computed/SideEffect)
-- [ ] `AstCompare.fs`: AST 同构比较 + 语义等价规则
-- [ ] WriteFidelity: classifyFidelity 改用 AST 比较
-- [ ] Noop shadow: diff-objects 改用 AST 比较
-- [ ] With-block: instance_create 参数自动解析 (降低 factoryHints 依赖)
-- [ ] 验证：hybrid-verify 对比旧结果，确认 Match 率提升
+### M1.5a: 机械重构 (低风险，可立即开始)
 
-### M3: 删旧代码 (Phase 3) — ✅ `bd07122`
+纯删代码 + 移字段，每步独立编译验证。
 
-> M1 选择了 full walk 方案，因此 M3 的清理目标与原计划不同：
-> - 保留 `walkAST` / `Accumulator` / `printExpr` / `AssetResolver`（serverInit 仍在使用）
-> - 删除 slim 类型和 slim walker（M1 后的死代码）
-> - 删除批量 CLI 基础设施
+- [ ] **消除双遍反编译** (§一 #2)
+  - 在并行 ForEach 中遇到 Create/PreCreate 时调 `extractFields`
+  - 删除 FieldDecl 串行循环
+  - 预建 `Dictionary<string, UndertaleCode>` 替代 `Seq.find` O(n)
+- [ ] **CodeIR 类型打散** (§一 #8)
+  - `CodeIR` 字段打散到 `ServerData`，删除 CodeIR 类型
+  - 删除死字段 `DataWinHash`、`ObjectIndex`
+  - `AnalysisContext.IR` 改为直接引用 ServerData 的字段
+- [ ] 验证：golden test 输出不变
 
-- [x] 删除 Program.fs 批量 CLI：`extract` 命令、`serializeIR`/`deserializeIR`/`loadCtx`/`IRDto`、`cmdExtract`、`loadRegistryHints`/`loadFactoryHints`、`runQuery`/`parseCommonArgs`/`requireObject`/`writeOutput`/`QueryError`、13 个批量命令分支
-- [x] 删除 Types.fs 死代码：`VarAccessSlim`、`CodeEntrySlim`、`SlimIR`、`toVarAccess`/`toCodeEntryIR`/`toCodeIR`
-- [x] 删除 Extract.fs 死代码：`AccumulatorSlim` + `walkASTSlim`（~360 行）
-- [x] 删除 Analysis.fs 死代码：`buildFromSlim`
-- [x] 验证：编译通过（TreatWarningsAsErrors），`ping`/`query` 命令测试通过
-- 净删除：**-866 行**，Program.fs 从 ~500 行缩减到 ~40 行
+### M1.5b: printExpr 按需化 + WrittenAst (架构变更，阻塞 M2)
+
+- [ ] VarAccess 新增 `WrittenAst: IExpressionNode option`
+- [ ] walkAST 中 8/11 处 printExpr 调用改为保留 AST 节点引用
+- [ ] WrittenExpr / ReadContext / ConditionContext 改为查询时按需生成
+  - 方案: lazy property (VarAccess 持有 AST ref，首次读时 print)
+- [ ] AssetResolver 推迟到按需查询时构建
+- [ ] 验证：golden test 输出 bit-identical，serverInit 内存下降
+
+### M2: AST 级分析增强 (第三节 + docs/HYBRID_ANALYSIS_REVIEW G13)
+
+> **前提**: M1.5b 完成，VarAccess 已持有 `WrittenAst`。
+> **约束**: 不创建 AstQuery.fs 反向查找，不重新引入 printExpr 全量预计算。
+
+- [ ] `ExprClassify.fs`: 表达式静态性分类 (Constant/Asset/ConstExpr/DsLookup/RegistryCall/Computed/SideEffect)
+- [ ] `AstCompare.fs`: AST 结构等价比较 (不含常量折叠/代数化简，留 M4)
+  - `BooleanNode(false)` ≡ `Int32Node(0)`
+  - `AssetReferenceNode` 按 (AssetType, Index) 比较
+- [ ] WriteFidelity: classifyFidelity 改用 AST 比较 (§三 #1, 准确率 60%→95%)
+- [ ] Noop shadow: diff-objects 改用 AST 比较 (§三 #4)
+- [ ] With-block: instance_create 参数自动解析 (§三 #5)
+- [ ] 验证：hybrid-verify Match 率提升
 
 ### M4: 高级增强 (可选，按需)
-- [ ] Provenance 自动推断（消除 registry hints）
-- [ ] Condition 结构化（条件链 + 互斥检测）
-- [ ] Return 值集分析（函数签名推断）
-- [ ] FieldDecl AST 比较（语义等价默认值）
+- [ ] Provenance 自动推断（消除 registry hints）(§三 #2)
+- [ ] Condition 结构化（条件链 + 互斥检测）(§三 #7)
+- [ ] Return 值集分析（函数签名推断）(§三 #6)
+- [ ] FieldDecl AST 比较（语义等价默认值）(§三 #8)
+- [ ] AstCompare 语义等价（常量折叠、代数化简）
+
+---
+
+## 六、审查笔记 (2026-03-12)
+
+### 当前状态
+
+- ✅ 常驻进程 + AST 缓存 → M2 的必要前提已就绪
+- ❌ §一 8 项简化只完成 2 项（序列化层 + GML dump）
+- ❌ ServerData.AstCache / GlobalCtx / CodeByName / DecompSettings **未被任何查询使用**
+- ❌ serverInit 仍然对 31000 个 entry 跑完整 printExpr，启动性能与批量模式无异
+
+### M1.5 拆分理由
+
+M1.5a（机械重构）和 M1.5b（架构变更）无依赖关系，拆开后：
+- M1.5a 可立即做，降低 CodeIR 概念负担
+- M1.5b 是 M2 的真正前提，风险集中管理
+
+### WrittenAst 设计决策
+
+`WrittenAst: IExpressionNode option` 在 M1.5b 中加入 VarAccess：
+
+```fsharp
+type VarAccess = {
+    ...
+    WrittenAst: IExpressionNode option   // 直接保留 AST 引用，8 字节指针
+    // WrittenExpr / ReadContext / ConditionContext 改为按需生成
+}
+```
+
+AstQuery 反向查找是反模式（把信息丢掉再找回来），直接持有引用更简单。
+
+### 验证策略
+
+每个 milestone 的 done 标准：
+1. `dotnet build` 零 warning（TreatWarningsAsErrors）
+2. server 模式 `ping` 返回
+3. `scripts/golden_test.ps1` 通过（对 o_inv_slot / o_inv_consum 全命令 diff）
