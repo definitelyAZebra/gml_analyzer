@@ -3,8 +3,10 @@ module GmlAnalyzer.QueryDiff
 
 open System
 open System.Collections.Generic
+open Underanalyzer.Decompiler.AST
 open GmlAnalyzer.Types
 open GmlAnalyzer.Analysis
+open GmlAnalyzer.AstCompare
 open GmlAnalyzer.Fmt
 open GmlAnalyzer.Query
 open GmlAnalyzer.QueryEvents
@@ -52,6 +54,10 @@ type ShadowedWriteEntry = {
     DsMapKey: string option
     ParentExpr: string option
     ChildExpr: string option
+    /// AST node of the parent's written expression.
+    ParentAst: IExpressionNode option
+    /// AST node of the child's written expression.
+    ChildAst: IExpressionNode option
 }
 
 /// Per-field entry within an actor's impact card.
@@ -307,21 +313,23 @@ let analyzeDiffObjects (ctx: AnalysisContext) (obj1: string) (obj2: string)
         chainPreservedEvents |> List.collect (fun ed ->
             let obj1Writes =
                 getSelfWritesForEvent ctx obj1EventMap ed.EventName
-                |> List.map (fun (_, va) -> (va.Field, va.DsMapKey), va.WrittenExpr)
+                |> List.map (fun (_, va) -> (va.Field, va.DsMapKey), (va.WrittenExpr, va.WrittenAst))
             let obj2Writes =
                 getSelfWritesForEvent ctx obj2EventMap ed.EventName
-                |> List.map (fun (_, va) -> (va.Field, va.DsMapKey), va.WrittenExpr)
+                |> List.map (fun (_, va) -> (va.Field, va.DsMapKey), (va.WrittenExpr, va.WrittenAst))
             // Find fields written by both sides (by unique (field, dsMapKey))
-            let obj1Keys = obj1Writes |> List.map fst |> Set.ofList
             let obj2Map  = obj2Writes |> Map.ofList
             obj1Writes
             |> List.filter (fun ((f, k), _) -> obj2Map.ContainsKey (f, k))
-            |> List.map (fun ((f, k), parentExpr) ->
+            |> List.map (fun ((f, k), (parentExpr, parentAst)) ->
+                let childExpr, childAst = obj2Map.[(f, k)]
                 { EventName = ed.EventName
                   FieldName = f
                   DsMapKey = k
                   ParentExpr = parentExpr
-                  ChildExpr = obj2Map.[(f, k)] })
+                  ChildExpr = childExpr
+                  ParentAst = parentAst
+                  ChildAst = childAst })
             // Deduplicate — same (event, field, key) can appear multiple times
             |> List.distinctBy (fun sw -> sw.EventName, sw.FieldName, sw.DsMapKey))
 
@@ -622,9 +630,14 @@ let formatDiffObjects (result: DiffObjectsResult) : string =
     // Shadowed writes (EXT events: both parent and child write)
     if not result.ShadowedWrites.IsEmpty then
         let isNoop (sw: ShadowedWriteEntry) =
-            match sw.ParentExpr, sw.ChildExpr with
-            | Some p, Some c -> sanitizeStr p = sanitizeStr c
-            | None, None -> true
+            // Prefer AST structural comparison; fall back to string if AST unavailable
+            match sw.ParentAst, sw.ChildAst with
+            | Some pa, Some ca -> astEqual pa ca
+            | None, None ->
+                match sw.ParentExpr, sw.ChildExpr with
+                | Some p, Some c -> sanitizeStr p = sanitizeStr c
+                | None, None -> true
+                | _ -> false
             | _ -> false
         let real  = result.ShadowedWrites |> List.filter (fun sw -> not (isNoop sw))
         let noops = result.ShadowedWrites |> List.filter isNoop

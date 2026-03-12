@@ -8,8 +8,10 @@
 module GmlAnalyzer.QueryHybrid
 
 open System.Collections.Generic
+open Underanalyzer.Decompiler.AST
 open GmlAnalyzer.Types
 open GmlAnalyzer.Analysis
+open GmlAnalyzer.AstCompare
 open GmlAnalyzer.Fmt
 open GmlAnalyzer.Query
 open GmlAnalyzer.QueryEvents
@@ -50,6 +52,8 @@ type WriteDetail = {
     QualifiedField: string
     EventName: string
     WrittenExpr: string option
+    /// AST node of the assigned value (for AST-level comparison).
+    WrittenAst: IExpressionNode option
     CodeEntryName: string
     /// True when the write happens inside a transitively-called script.
     ViaScript: bool
@@ -277,6 +281,7 @@ let private collectObjectWriteDetails (ctx: AnalysisContext) (objName: string) =
                             QualifiedField = qualifyField va.Field va.DsMapKey
                             EventName = ev.EventName
                             WrittenExpr = va.WrittenExpr
+                            WrittenAst = va.WrittenAst
                             CodeEntryName = ev.CodeEntryName
                             ViaScript = false
                             ConditionContext = va.ConditionContext
@@ -302,6 +307,7 @@ let private collectObjectWriteDetails (ctx: AnalysisContext) (objName: string) =
                                 QualifiedField = qualifyField va.Field va.DsMapKey
                                 EventName = ev.EventName
                                 WrittenExpr = va.WrittenExpr
+                                WrittenAst = va.WrittenAst
                                 CodeEntryName = cur
                                 ViaScript = true
                                 ConditionContext = va.ConditionContext
@@ -315,11 +321,23 @@ let private collectObjectWriteDetails (ctx: AnalysisContext) (objName: string) =
     details
 
 /// Classify how closely a child's writes match the parent's for the same field.
+/// Prefers AST structural comparison (via AstCompare); falls back to string
+/// comparison when AST is unavailable.
 let private classifyFidelity
     (parentWrites: WriteDetail list)
     (childWrites: WriteDetail list)
     : FidelityLevel =
-    // Normalise expression for comparison: trim "via " prefix from ds_map writes
+    // Phase 1: AST-level comparison — check if any (event, AST) pair matches
+    let hasAstMatch =
+        parentWrites |> List.exists (fun pw ->
+            pw.WrittenAst.IsSome &&
+            childWrites |> List.exists (fun cw ->
+                cw.WrittenAst.IsSome
+                && pw.EventName = cw.EventName
+                && astEqual pw.WrittenAst.Value cw.WrittenAst.Value))
+    if hasAstMatch then Match
+    else
+    // Phase 2: string fallback for entries without AST
     let normExpr (e: string option) =
         match e with
         | Some s when s.StartsWith("via ") -> Some (s.Substring(4))
