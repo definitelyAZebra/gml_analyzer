@@ -1502,9 +1502,9 @@ let extractFromDataWin (dataWinPath: string) (factoryHints: Map<string, int>) (d
 // ── Server mode initialization ───────────────────────────────────
 // ══════════════════════════════════════════════════════════════════
 
-/// Server-mode result: slim IR + AST cache + decompile context for on-demand queries.
+/// Server-mode result: full IR + AST cache + decompile context for on-demand queries.
 type ServerData = {
-    IR: SlimIR
+    IR: CodeIR
     /// code entry name → decompiled AST root.
     AstCache: Dictionary<string, IStatementNode>
     /// Shared decompile context (for ASTPrinter on-demand).
@@ -1514,8 +1514,8 @@ type ServerData = {
     CodeByName: Dictionary<string, UndertaleCode>
 }
 
-/// Load data.win and build the SlimIR + AST cache in a single pass.
-/// Uses walkASTSlim (no printExpr overhead for WrittenExpr/ReadContext/ConditionContext).
+/// Load data.win and build the full CodeIR + AST cache in a single pass.
+/// Uses the full walkAST to populate WrittenExpr/ReadContext/ConditionContext.
 let serverInit (dataWinPath: string) (factoryHints: Map<string, int>) (progress: string -> unit) : ServerData =
     // ── Load data.win ─────────────────────────────────────────────
     progress "Loading data.win..."
@@ -1644,7 +1644,7 @@ let serverInit (dataWinPath: string) (factoryHints: Map<string, int>) (progress:
 
     progress $"  {fieldDecls.Length} field declarations across {allFields.Count} objects"
 
-    // ── Single-pass: decompile all code entries → AST cache + slim walk ──
+    // ── Single-pass: decompile all code entries → AST cache + full walk ──
     progress "Decompiling and walking all code entries..."
     let codeEntries = data.Code |> Seq.toArray
     progress $"  {codeEntries.Length} code entries to process"
@@ -1656,7 +1656,7 @@ let serverInit (dataWinPath: string) (factoryHints: Map<string, int>) (progress:
 
     let astCache = ConcurrentDictionary<string, IStatementNode>()
     let codeByName = ConcurrentDictionary<string, UndertaleCode>()
-    let results = ConcurrentBag<CodeEntrySlim>()
+    let results = ConcurrentBag<CodeEntryIR>()
     let mutable progressCount = 0
 
     Parallel.ForEach(
@@ -1677,20 +1677,21 @@ let serverInit (dataWinPath: string) (factoryHints: Map<string, int>) (progress:
                 ast.Print(printer)
                 let lineMap = printer.NodeLineMap
 
-                // Slim walk
-                let acc = AccumulatorSlim()
+                // Full walk — produces CodeEntryIR with all expression fields
+                let acc = Accumulator()
                 let callerObj =
                     match codeToObject.TryGetValue(name) with
                     | true, n -> Some n
                     | _ -> None
-                walkASTSlim objIndexToName res userScriptNames factoryHints acc lineMap false (None: (string * bool) option) callerObj None (ast :> IBaseASTNode)
-                let ir = acc.ToCodeEntrySlim(name)
+                walkAST objIndexToName res userScriptNames factoryHints acc lineMap false (None: (string * bool) option) callerObj None (ast :> IBaseASTNode)
+                let ir = acc.ToCodeEntryIR(name)
                 if ir.VarAccesses.Length > 0
                    || ir.WithBlocks.Length > 0
                    || ir.ScriptCalls.Length > 0
                    || ir.EventPerforms.Length > 0
                    || ir.EventPerformObjects.Length > 0
-                   || ir.HasEventInherited then
+                   || ir.HasEventInherited
+                   || ir.ReturnExprs.Length > 0 then
                     results.Add(ir)
             with _ -> ()
 
@@ -1701,7 +1702,8 @@ let serverInit (dataWinPath: string) (factoryHints: Map<string, int>) (progress:
 
     progress $"  Done: {results.Count} code entries with data, {astCache.Count} ASTs cached"
 
-    let slimIR : SlimIR = {
+    let ir : CodeIR = {
+        DataWinHash = ""
         Objects = objects |> Seq.toList
         ObjectIndex = objects |> Seq.map (fun o -> o.Name, o.Index) |> Map.ofSeq
         CodeEntries = results |> Seq.toList
@@ -1710,7 +1712,7 @@ let serverInit (dataWinPath: string) (factoryHints: Map<string, int>) (progress:
     }
 
     {
-        IR = slimIR
+        IR = ir
         AstCache = Dictionary(astCache)
         GlobalCtx = globalCtx
         DecompSettings = decompSettings

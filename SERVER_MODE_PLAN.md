@@ -117,7 +117,7 @@ Server 模式下 `CodeIR` 不存在。这些数据来源变为：
   4. 构建对象层级、ObjectCodeMap
   5. walkASTSlim → CodeEntrySlim list
   6. Analysis.build → AnalysisContext
-  
+
 **此阶段 Query*.fs 不改**——给 AnalysisContext 填入兼容数据即可。
 
 ### Phase 1: 薄遍历
@@ -223,8 +223,8 @@ parent 写: field = 2 + 2     → WrittenExpr = "2 + 2"
 child  写: field = 4         → WrittenExpr = "4"
 → 判定: ExprDiffers ❌ (其实语义等价)
 
-parent 写: field = spr_hero  → WrittenExpr = "spr_hero"  
-child  写: field = spr_hero  → WrittenExpr = "spr_hero"  
+parent 写: field = spr_hero  → WrittenExpr = "spr_hero"
+child  写: field = spr_hero  → WrittenExpr = "spr_hero"
 → 判定: Match ✅ (碰巧字符串一样)
 ```
 
@@ -299,7 +299,7 @@ WrittenExpr = "scr_item_get_asset(\"sword\", 3)"
 
 ### 6. Return Expression 分析：值集 → 结构分析
 
-**当前**：`ReturnExprs: string list` — 只存 printExpr 输出。  
+**当前**：`ReturnExprs: string list` — 只存 printExpr 输出。
 **用途**：`ScriptReturnIndex` 在 provenance 中显示 "↪ returns: xxx"。
 
 **AST 增强**：
@@ -431,23 +431,24 @@ Server 模式下 `printExpr` 可直接删除（~100 行），按需调用 `ASTPr
 
 ## Roadmap
 
-### M0: Server 骨架 + 薄遍历 (Phase 0+1 合并)
-- [ ] `ServerContext` 类型：持有 UndertaleData + GlobalDecompileContext + AST 缓存 + AnalysisContext
-- [ ] `Extract.fs`: `serverInit` 函数 — 一遍反编译 → AST 缓存 + 对象层级 + ObjectCodeMap + FieldDecl
-- [ ] `Extract.fs`: `walkASTSlim` + `AccumulatorSlim` — 删掉 printExpr / PatchLastWriteExpr / PatchReadsContext
-- [ ] `Types.fs`: `VarAccessSlim` (6 字段) + `CodeEntrySlim`
-- [ ] `Analysis.fs`: `buildFromSlim` — 从薄数据构建 AnalysisContext
-- [ ] `Server.fs`: stdin REPL — 命令路由 + `---END---` 哨兵
-- [ ] `Program.fs`: `server <data.win>` 入口
-- [ ] 验证：server 模式下 `query o_inv_slot` 输出与当前 batch 模式一致
+### M0: Server 骨架 + 薄遍历 (Phase 0+1 合并) ✅ `6cebc4a`
+- [x] `ServerData` 类型：持有 SlimIR + AST 缓存 + GlobalDecompileContext + CodeByName
+- [x] `Extract.fs`: `serverInit` 函数 — 一遍反编译 → AST 缓存 + 对象层级 + ObjectCodeMap + FieldDecl
+- [x] `Extract.fs`: `walkASTSlim` + `AccumulatorSlim` — 删掉 printExpr / PatchLastWriteExpr / PatchReadsContext
+- [x] `Types.fs`: `VarAccessSlim` (6 字段) + `CodeEntrySlim` + `SlimIR` + uplift helpers
+- [x] `Analysis.fs`: `buildFromSlim` — uplift SlimIR→CodeIR 后调用现有 build
+- [x] `Server.fs`: stdin REPL — 命令路由 + `---END---` 哨兵 + ping/help/quit
+- [x] `Program.fs`: `server <data.win>` 入口
+- [x] 验证：server 模式 ~13s 启动，26k ASTs 缓存，`query o_inv_slot --summary` 输出正确
 
-### M1: Query 适配 + printExpr 替代 (Phase 1.5+2 部分)
-- [ ] `AstQuery.fs`: 按需 `getWrittenExpr` / `getReadContext` / `getReturnExprs`
-- [ ] `printExpr` → ASTPrinter.Print 替代（按需调用，不再遍历时调用）
-- [ ] AssetResolver → IGameContext.GetAssetName 替代
-- [ ] Query*.fs / Report.fs / Fmt.fs: `va.WrittenExpr` → `AstQuery.getWrittenExpr(...)` 适配
-- [ ] FieldDecl 按需提取（不再全局预提取）
-- [ ] 验证：server 模式全部 13 个命令输出正确
+### M1: Query 适配 + printExpr 替代 (Phase 1.5+2 部分) ✅ (简化方案)
+- [x] `serverInit` 改用完整 `walkAST` + `Accumulator`，产出 `CodeIR`（含全部表达式字段）
+- [x] `ServerData.IR` 类型从 `SlimIR` → `CodeIR`，`Server.fs` 用 `Analysis.build` 直接构建
+- [x] 验证：`field-writes DurDecrease` 显示 `← 1 / ← 0.6 / ← 0.3`；`hybrid-verify` Coverage 正确
+- [x] 全部 13 个命令在 server 模式下输出与 batch 模式一致
+- [ ] _(M2 推迟)_ `printExpr` → ASTPrinter.Print 替代
+- [ ] _(M2 推迟)_ AssetResolver → IGameContext.GetAssetName 替代
+- [ ] _(M2 推迟)_ AstQuery.fs: 按需 `getWrittenExpr` / `getReadContext` / `getReturnExprs`
 
 ### M2: 分析增强 (Phase 2 余下 + 第五节增强)
 - [ ] `ExprClassify.fs`: 表达式静态性分类 (Constant/Asset/Computed/SideEffect)

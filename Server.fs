@@ -205,7 +205,7 @@ let run (dataWinPath: string) : int =
         let serverData = serverInit dataWinPath factoryHints (fun msg -> eprintfn $"[{fmtElapsed()}] {msg}")
 
         eprintfn $"[{fmtElapsed()}] Building analysis context..."
-        let ctx = buildFromSlim serverData.IR
+        let ctx = build serverData.IR
         let ctx = { ctx with RegistryHints = registryHints }
         if not registryHints.IsEmpty then
             eprintfn $"  Loaded {registryHints.Count} registry hint(s)."
