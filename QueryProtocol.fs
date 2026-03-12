@@ -63,7 +63,7 @@ let analyzeProtocols (ctx: AnalysisContext) (targetObject: string) : ProtocolAna
     let ancestorSet = scope.AncestorSet
 
     let totalWith =
-        ctx.IR.CodeEntries |> List.sumBy (fun ce -> ce.WithBlocks.Length)
+        ctx.CodeEntries |> List.sumBy (fun ce -> ce.WithBlocks.Length)
     let totalDot =
         allSites |> List.filter (fun s -> s.Mechanism = DotAccess) |> List.length
     let resolvedSites =

@@ -1,6 +1,6 @@
 ﻿/// Layer 2: Query engine — consumes AnalysisContext for fast repeated queries.
 ///
-/// All public functions take an AnalysisContext (pre-built from CodeIR) and
+/// All public functions take an AnalysisContext (pre-built from ServerData) and
 /// return typed result records that can be serialized as JSON or formatted as text.
 module GmlAnalyzer.Query
 
@@ -68,7 +68,7 @@ let analyzeFields (ctx: AnalysisContext) (targetObject: string) (maxDepth: int) 
     let createChainScripts =
         let scripts = HashSet<string>()
         let bfs = Queue<string>()
-        for cm in ctx.IR.ObjectCodeMaps do
+        for cm in ctx.ObjectCodeMaps do
             if fieldAncestorSet.Contains cm.ObjectName then
                 for ev in cm.Events do
                     if ev.EventName.StartsWith("Create") || ev.EventName.StartsWith("PreCreate") then
@@ -88,7 +88,7 @@ let analyzeFields (ctx: AnalysisContext) (targetObject: string) (maxDepth: int) 
         scope.AncestorChain |> List.mapi (fun i n -> n, i) |> Map.ofList
 
     let canonicalByName =
-        ctx.IR.FieldDecls
+        ctx.FieldDecls
         |> List.filter (fun fd -> fieldAncestorSet.Contains fd.DeclaredIn)
         |> List.groupBy (fun fd -> fd.Name)
         |> List.map (fun (name, decls) ->
@@ -107,7 +107,7 @@ let analyzeFields (ctx: AnalysisContext) (targetObject: string) (maxDepth: int) 
         |> Map.ofList
 
     let overridesByName =
-        ctx.IR.FieldDecls
+        ctx.FieldDecls
         |> List.filter (fun fd ->
             not (fieldAncestorSet.Contains fd.DeclaredIn)
             && scope.DescendantSet.Contains fd.DeclaredIn
@@ -119,7 +119,7 @@ let analyzeFields (ctx: AnalysisContext) (targetObject: string) (maxDepth: int) 
     //    have no FieldDecl from any ancestor Create event. ──
     let implicitByName =
         let firstSeen = System.Collections.Generic.Dictionary<string, string>()
-        for ce in ctx.IR.CodeEntries do
+        for ce in ctx.CodeEntries do
             if createChainScripts.Contains ce.Name then
                 for va in ce.VarAccesses do
                     if va.IsWrite && va.Kind = Self && va.TargetObj.IsNone

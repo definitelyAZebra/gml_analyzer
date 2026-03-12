@@ -34,7 +34,7 @@ let private respondError (msg: string) =
 let private requireObject (ctx: AnalysisContext) (name: string) =
     if not (ctx.ObjectByName.ContainsKey name) then
         let matches =
-            ctx.IR.Objects
+            ctx.Objects
             |> List.filter (fun o -> o.Name.Contains(name, StringComparison.OrdinalIgnoreCase))
             |> List.truncate 20
         let extra =
@@ -205,16 +205,16 @@ let run (dataWinPath: string) : int =
         let serverData = serverInit dataWinPath factoryHints (fun msg -> eprintfn $"[{fmtElapsed()}] {msg}")
 
         eprintfn $"[{fmtElapsed()}] Building analysis context..."
-        let ctx = build serverData.IR
+        let ctx = build serverData.Objects serverData.CodeEntries serverData.FieldDecls serverData.ObjectCodeMaps
         let ctx = { ctx with RegistryHints = registryHints }
         if not registryHints.IsEmpty then
             eprintfn $"  Loaded {registryHints.Count} registry hint(s)."
 
         sw.Stop()
         eprintfn $"[{fmtElapsed()}] Server ready. {serverData.AstCache.Count} ASTs cached."
-        eprintfn $"  Objects: {serverData.IR.Objects.Length}"
-        eprintfn $"  Code entries: {serverData.IR.CodeEntries.Length}"
-        eprintfn $"  Field decls: {serverData.IR.FieldDecls.Length}"
+        eprintfn $"  Objects: {serverData.Objects.Length}"
+        eprintfn $"  Code entries: {serverData.CodeEntries.Length}"
+        eprintfn $"  Field decls: {serverData.FieldDecls.Length}"
         // Signal readiness
         Console.Out.WriteLine(sentinel)
         Console.Out.Flush()

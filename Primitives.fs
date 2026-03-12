@@ -287,7 +287,7 @@ let resolveFieldOrigins
 
     // field → declaring object (highest ancestor that declares it)
     let declIndex =
-        ctx.IR.FieldDecls
+        ctx.FieldDecls
         |> Seq.filter (fun fd -> lineageSet.Contains fd.DeclaredIn)
         |> Seq.groupBy (fun fd -> fd.Name)
         |> Seq.map (fun (name, decls) ->

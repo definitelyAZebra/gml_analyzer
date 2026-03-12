@@ -1,6 +1,6 @@
-/// Analysis context — pre-built indexes over a CodeIR for fast repeated queries.
+/// Analysis context — pre-built indexes over extracted data for fast repeated queries.
 ///
-/// Build once per session with AnalysisContext.build(ir), then pass to any query.
+/// Build once per session, then pass to any query.
 /// All indexes are immutable after construction; thread-safe for concurrent reads.
 module GmlAnalyzer.Analysis
 
@@ -25,8 +25,14 @@ let resolveCallee (entryIndex: Map<string, CodeEntryIR>) (calleeName: string) : 
 // ── AnalysisContext ───────────────────────────────────────────────
 
 type AnalysisContext = {
-    /// IR this context was built from.
-    IR: CodeIR
+    /// All game objects with hierarchy info.
+    Objects: ObjectInfo list
+    /// All code entries with extracted facts.
+    CodeEntries: CodeEntryIR list
+    /// All field declarations (from Create events of all objects).
+    FieldDecls: FieldDecl list
+    /// Object → event → code entry mapping.
+    ObjectCodeMaps: ObjectCodeMap list
 
     /// code entry name → CodeEntryIR (O(1) lookup).
     EntryIndex: Map<string, CodeEntryIR>
@@ -88,8 +94,13 @@ type AnalysisContext = {
     EPByTypeSubtype: Map<string * string, string list>
 }
 
-/// Build all indexes from a CodeIR. Call once per session (~50–150 ms).
-let build (ir: CodeIR) : AnalysisContext =
+/// Build all indexes from extracted data. Call once per session (~50–150 ms).
+let build
+    (objects: ObjectInfo list)
+    (codeEntries: CodeEntryIR list)
+    (fieldDecls: FieldDecl list)
+    (objectCodeMaps: ObjectCodeMap list)
+    : AnalysisContext =
     let inline getOrAddList (dict: Dictionary<'k, ResizeArray<'v>>) (key: 'k) =
         match dict.TryGetValue(key) with
         | true, l -> l
@@ -99,22 +110,22 @@ let build (ir: CodeIR) : AnalysisContext =
             a
 
     let entryIndex =
-        ir.CodeEntries |> Seq.map (fun ce -> ce.Name, ce) |> Map.ofSeq
+        codeEntries |> Seq.map (fun ce -> ce.Name, ce) |> Map.ofSeq
 
     let codeToObject =
-        ir.ObjectCodeMaps
+        objectCodeMaps
         |> Seq.collect (fun cm -> cm.Events |> Seq.map (fun e -> e.CodeEntryName, cm.ObjectName))
         |> Map.ofSeq
 
     let objectByName =
-        ir.Objects |> Seq.map (fun o -> o.Name, o) |> Map.ofSeq
+        objects |> Seq.map (fun o -> o.Name, o) |> Map.ofSeq
 
     // ── Call graph + reverse call graph ──────────────────────────
     let fwd = Dictionary<string, ResizeArray<string>>()
     let rev = Dictionary<string, ResizeArray<string>>()
     let bareFwd = Dictionary<string, ResizeArray<string>>()
 
-    for ce in ir.CodeEntries do
+    for ce in codeEntries do
         let callers =
             if not (fwd.ContainsKey ce.Name) then
                 let a = ResizeArray<string>()
@@ -149,7 +160,7 @@ let build (ir: CodeIR) : AnalysisContext =
     let writes = Dictionary<string, ResizeArray<string * VarAccess>>()
     let reads  = Dictionary<string, ResizeArray<string * VarAccess>>()
 
-    for ce in ir.CodeEntries do
+    for ce in codeEntries do
         for va in ce.VarAccesses do
             let idx = if va.IsWrite then writes else reads
             let lst = getOrAddList idx va.Field
@@ -160,10 +171,10 @@ let build (ir: CodeIR) : AnalysisContext =
     let fieldReadIndex =
         reads  |> Seq.map (fun kv -> kv.Key, kv.Value |> Seq.toList) |> Map.ofSeq
 
-    // ── With-edge index ───────────────────────────────────────────
+    // ── With-edge index ─────────────────────────────────────────────
     let withEdges = Dictionary<string, ResizeArray<string>>()
 
-    for ce in ir.CodeEntries do
+    for ce in codeEntries do
         for wb in ce.WithBlocks do
             if wb.TargetKind = ResolvedObject then
                 let lst = getOrAddList withEdges wb.TargetName
@@ -174,7 +185,7 @@ let build (ir: CodeIR) : AnalysisContext =
 
     // ── Script return expression index ────────────────────────────
     let scriptReturnIndex =
-        ir.CodeEntries
+        codeEntries
         |> Seq.filter (fun ce -> not ce.ReturnExprs.IsEmpty)
         |> Seq.map (fun ce -> ce.Name, ce.ReturnExprs)
         |> Map.ofSeq
@@ -182,7 +193,7 @@ let build (ir: CodeIR) : AnalysisContext =
     // ── Ancestor check index ──────────────────────────────────────
     let ancChecks = Dictionary<string, ResizeArray<string>>()
 
-    for ce in ir.CodeEntries do
+    for ce in codeEntries do
         for objName in ce.AncestorChecks do
             let lst = getOrAddList ancChecks objName
             lst.Add(ce.Name)
@@ -193,7 +204,7 @@ let build (ir: CodeIR) : AnalysisContext =
     // ── With-context call index ─────────────────────────────────
     let withCtxCalls = Dictionary<string, ResizeArray<string * string>>()
 
-    for ce in ir.CodeEntries do
+    for ce in codeEntries do
         for call in ce.ScriptCalls do
             match call.WithTarget with
             | Some target ->
@@ -212,7 +223,7 @@ let build (ir: CodeIR) : AnalysisContext =
     let epoByTarget = Dictionary<string, ResizeArray<string * EventPerformObject>>()
     let epByTS = Dictionary<string * string, ResizeArray<string>>()
 
-    for ce in ir.CodeEntries do
+    for ce in codeEntries do
         for va in ce.VarAccesses do
             match va.Kind, va.TargetObj with
             | DotAccess, Some tobj ->
@@ -233,7 +244,10 @@ let build (ir: CodeIR) : AnalysisContext =
     let epByTypeSubtype =
         epByTS |> Seq.map (fun kv -> kv.Key, kv.Value |> Seq.distinct |> Seq.toList) |> Map.ofSeq
 
-    { IR             = ir
+    { Objects        = objects
+      CodeEntries    = codeEntries
+      FieldDecls     = fieldDecls
+      ObjectCodeMaps = objectCodeMaps
       EntryIndex     = entryIndex
       CodeToObject   = codeToObject
       ObjectByName   = objectByName
@@ -248,7 +262,7 @@ let build (ir: CodeIR) : AnalysisContext =
       WithContextCalls = withContextCalls
       BareCallGraph    = bareCallGraph
       ObjectCodeMapIndex =
-        ir.ObjectCodeMaps |> Seq.map (fun cm -> cm.ObjectName, cm) |> Map.ofSeq
+        objectCodeMaps |> Seq.map (fun cm -> cm.ObjectName, cm) |> Map.ofSeq
       DotAccessByTarget = dotAccessByTarget
       EPOByTarget       = epoByTargetIdx
       EPByTypeSubtype   = epByTypeSubtype }
@@ -326,7 +340,7 @@ let findReachable
     let chainOf = Dictionary<string, string list>()
 
     // Phase 1: Direct — code entries owned by lineage members.
-    for cm in ctx.IR.ObjectCodeMaps do
+    for cm in ctx.ObjectCodeMaps do
         if lineageSet.Contains cm.ObjectName then
             for ev in cm.Events do
                 if result.TryAdd(ev.CodeEntryName, Direct) then

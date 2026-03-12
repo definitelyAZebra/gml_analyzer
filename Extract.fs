@@ -1,4 +1,4 @@
-/// Layer 1: Extract target-independent facts from data.win into CodeIR.
+/// Layer 1: Extract target-independent facts from data.win into ServerData.
 ///
 /// Loads data.win via UndertaleModLib, decompiles every code entry via
 /// Underanalyzer's DecompileToAST(), walks each AST exactly once, and
@@ -842,9 +842,16 @@ let rec private extractFields
 // ── Server mode initialization ───────────────────────────────────
 // ══════════════════════════════════════════════════════════════════
 
-/// Server-mode result: full IR + AST cache + decompile context for on-demand queries.
+/// Server-mode result: extracted data + AST cache + decompile context.
 type ServerData = {
-    IR: CodeIR
+    /// All game objects with hierarchy info.
+    Objects: ObjectInfo list
+    /// All code entries with extracted facts.
+    CodeEntries: CodeEntryIR list
+    /// All field declarations (from Create events of all objects).
+    FieldDecls: FieldDecl list
+    /// Object → event → code entry mapping.
+    ObjectCodeMaps: ObjectCodeMap list
     /// code entry name → decompiled AST root.
     AstCache: Dictionary<string, IStatementNode>
     /// Shared decompile context (for ASTPrinter on-demand).
@@ -955,44 +962,20 @@ let serverInit (dataWinPath: string) (factoryHints: Map<string, int>) (progress:
         |> Seq.concat
         |> HashSet
 
-    // ── Field declarations (from ASTs) ────────────────────────────
-    progress "Extracting field declarations..."
-    let allFields = Dictionary<string, Dictionary<string, FieldDecl>>()
+    // ── Code entry → event info (for merged field extraction) ────
+    let codeToEventInfo = Dictionary<string, string * string>()
+    for ocm in objectCodeMaps do
+        for ev in ocm.Events do
+            codeToEventInfo.[ev.CodeEntryName] <- (ocm.ObjectName, ev.EventName)
 
-    for objCodeMap in objectCodeMaps do
-        let objName = objCodeMap.ObjectName
-        for entry in objCodeMap.Events do
-            let isCreate =
-                entry.EventName.StartsWith("Create")
-                || entry.EventName.StartsWith("PreCreate")
-            let code = data.Code |> Seq.find (fun c -> c.Name.Content = entry.CodeEntryName)
-            try
-                let ctx = DecompileContext(globalCtx, code, decompSettings)
-                let ast = ctx.DecompileToAST()
-                match ast with
-                | :? BlockNode as blk ->
-                    if not (allFields.ContainsKey objName) then
-                        allFields.[objName] <- Dictionary()
-                    extractFields res objName entry.EventName isCreate allFields.[objName] blk
-                | _ -> ()
-            with _ -> ()
+    // Thread-safe field accumulator (populated during the parallel walk below).
+    let allFields = ConcurrentDictionary<string, Dictionary<string, FieldDecl>>()
+    let fieldLocks = ConcurrentDictionary<string, obj>()
 
-    let fieldDecls =
-        allFields
-        |> Seq.collect (fun kv -> kv.Value.Values)
-        |> Seq.toList
-
-    progress $"  {fieldDecls.Length} field declarations across {allFields.Count} objects"
-
-    // ── Single-pass: decompile all code entries → AST cache + full walk ──
+    // ── Single-pass: decompile → walkAST + extractFields ──────────
     progress "Decompiling and walking all code entries..."
     let codeEntries = data.Code |> Seq.toArray
     progress $"  {codeEntries.Length} code entries to process"
-
-    let codeToObject = Dictionary<string, string>()
-    for ocm in objectCodeMaps do
-        for ev in ocm.Events do
-            codeToObject.[ev.CodeEntryName] <- ocm.ObjectName
 
     let astCache = ConcurrentDictionary<string, IStatementNode>()
     let codeByName = ConcurrentDictionary<string, UndertaleCode>()
@@ -1018,21 +1001,40 @@ let serverInit (dataWinPath: string) (factoryHints: Map<string, int>) (progress:
                 let lineMap = printer.NodeLineMap
 
                 // Full walk — produces CodeEntryIR with all expression fields
-                let acc = Accumulator()
-                let callerObj =
-                    match codeToObject.TryGetValue(name) with
-                    | true, n -> Some n
-                    | _ -> None
-                walkAST objIndexToName res userScriptNames factoryHints acc lineMap false (None: (string * bool) option) callerObj None (ast :> IBaseASTNode)
-                let ir = acc.ToCodeEntryIR(name)
-                if ir.VarAccesses.Length > 0
-                   || ir.WithBlocks.Length > 0
-                   || ir.ScriptCalls.Length > 0
-                   || ir.EventPerforms.Length > 0
-                   || ir.EventPerformObjects.Length > 0
-                   || ir.HasEventInherited
-                   || ir.ReturnExprs.Length > 0 then
-                    results.Add(ir)
+                try
+                    let acc = Accumulator()
+                    let callerObj =
+                        match codeToEventInfo.TryGetValue(name) with
+                        | true, (objName, _) -> Some objName
+                        | _ -> None
+                    walkAST objIndexToName res userScriptNames factoryHints acc lineMap false (None: (string * bool) option) callerObj None (ast :> IBaseASTNode)
+                    let ir = acc.ToCodeEntryIR(name)
+                    if ir.VarAccesses.Length > 0
+                       || ir.WithBlocks.Length > 0
+                       || ir.ScriptCalls.Length > 0
+                       || ir.EventPerforms.Length > 0
+                       || ir.EventPerformObjects.Length > 0
+                       || ir.HasEventInherited
+                       || ir.ReturnExprs.Length > 0 then
+                        results.Add(ir)
+                with _ -> ()
+
+                // Extract field declarations from object events (separate try
+                // so a walkAST failure doesn't skip field extraction)
+                match codeToEventInfo.TryGetValue(name) with
+                | true, (objName, evtName) ->
+                    try
+                        match ast with
+                        | :? BlockNode as blk ->
+                            let isCreate = evtName.StartsWith("Create") || evtName.StartsWith("PreCreate")
+                            let lockObj = fieldLocks.GetOrAdd(objName, fun _ -> obj())
+                            lock lockObj (fun () ->
+                                let fields = allFields.GetOrAdd(objName, fun _ -> Dictionary())
+                                extractFields res objName evtName isCreate fields blk
+                            )
+                        | _ -> ()
+                    with _ -> ()
+                | _ -> ()
             with _ -> ()
 
             let p = System.Threading.Interlocked.Increment(&progressCount)
@@ -1040,19 +1042,18 @@ let serverInit (dataWinPath: string) (factoryHints: Map<string, int>) (progress:
                 progress $"  {p}/{codeEntries.Length}"
     ) |> ignore
 
-    progress $"  Done: {results.Count} code entries with data, {astCache.Count} ASTs cached"
+    let fieldDecls =
+        allFields
+        |> Seq.collect (fun kv -> kv.Value.Values)
+        |> Seq.toList
 
-    let ir : CodeIR = {
-        DataWinHash = ""
-        Objects = objects |> Seq.toList
-        ObjectIndex = objects |> Seq.map (fun o -> o.Name, o.Index) |> Map.ofSeq
-        CodeEntries = results |> Seq.toList
-        FieldDecls = fieldDecls
-        ObjectCodeMaps = objectCodeMaps |> Seq.toList
-    }
+    progress $"  Done: {results.Count} code entries with data, {astCache.Count} ASTs cached, {fieldDecls.Length} field decls across {allFields.Count} objects"
 
     {
-        IR = ir
+        Objects = objects |> Seq.toList
+        CodeEntries = results |> Seq.sortBy (fun ce -> ce.Name) |> Seq.toList
+        FieldDecls = fieldDecls
+        ObjectCodeMaps = objectCodeMaps |> Seq.toList
         AstCache = Dictionary(astCache)
         GlobalCtx = globalCtx
         DecompSettings = decompSettings

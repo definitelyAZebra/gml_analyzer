@@ -1,4 +1,4 @@
-/// Code Intelligence IR — target-independent facts extracted from data.win ASTs.
+/// Code Intelligence types — target-independent facts extracted from data.win ASTs.
 ///
 /// Layer 1 (Extract) populates this IR once (~3 min).
 /// Layer 2 (Query) consumes it for any object in seconds.
@@ -247,22 +247,6 @@ type FactoryHint = {
     ObjectParam: int
 }
 
-// ── Top-level IR ──────────────────────────────────────────────────
-
-/// The complete Code Intelligence IR — everything extracted from data.win.
-type CodeIR = {
-    /// Game version / data.win identity (for cache invalidation).
-    DataWinHash: string
-    /// All game objects with hierarchy info.
-    Objects: ObjectInfo list
-    /// Object name → index for fast lookup.
-    ObjectIndex: Map<string, int>
-    /// All code entries with extracted facts.
-    CodeEntries: CodeEntryIR list
-    /// All field declarations (from Create events of all objects).
-    FieldDecls: FieldDecl list
-    /// Object → event → code entry mapping.
-    ObjectCodeMaps: ObjectCodeMap list
-}
+// (CodeIR deleted in M1.5a — fields promoted into ServerData / AnalysisContext)
 
 

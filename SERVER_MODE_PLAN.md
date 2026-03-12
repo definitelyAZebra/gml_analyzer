@@ -15,14 +15,14 @@
 
 | # | 简化 | 状态 | 归入 |
 |---|------|------|------|
-| 2 | 消除 Extract 双遍反编译 (FieldDecl 串行 + 并行 walkAST 各自反编译) | ⏳ | M1.5a |
-| 3 | printExpr 从"必调"降为"按需" (8/11 处可删) | ⏳ | M1.5b |
+| 2 | 消除 Extract 双遍反编译 (FieldDecl 串行 + 并行 walkAST 合并为单次并行遍历) | ✅ | M1.5a |
+| 3 | printExpr 从“必调”降为“按需” (8/11 处可删) | ⏳ | M1.5b |
 | 4 | VarAccess 瘦身 (删 WrittenExpr/ReadContext/ConditionContext, 加 WrittenAst) | 🔲 | M1.5b |
-| 5 | FieldDecl 提取变懒 (并行遍历中顺手调 extractFields) | ⏳ | M1.5a |
+| 5 | FieldDecl 提取变懒 (并行遍历中顺手调 extractFields) | ✅ | M1.5a |
 | 7 | AssetResolver 推迟到按需查询时构建 | ⏳ | M1.5b |
-| 8 | CodeIR 类型打散到 ServerData, 删死字段 DataWinHash/ObjectIndex | ⏳ | M1.5a |
+| 8 | CodeIR 类型删除, 字段打散到 ServerData/AnalysisContext, 删 DataWinHash/ObjectIndex | ✅ | M1.5a |
 
-已完成: ✅ §1 序列化层 (M3), ✅ §6 GML dump 按需化 (M3)
+已完成: ✅ §1 序列化层 (M3), ✅ §6 GML dump 按需化 (M3), ✅ §2+§5+§8 双遍反编译消除 + CodeIR 打散 (M1.5a)
 
 ---
 
@@ -273,20 +273,20 @@ Server 模式下 `printExpr` 可直接删除（~100 行），按需调用 `ASTPr
 | **M0** | `6cebc4a` | Server 骨架 + AST 缓存，`server data.win` 启动 |
 | **M1** | `2e03c27` | Full walkAST in serverInit，14 命令 output parity |
 | **M3** | `bd07122` | 删 batch CLI + slim types (-1160 行)，server-only 入口 |
+| **M1.5a** | | 消除双遍反编译 + CodeIR 删除，单次并行遍历 |
 
-### M1.5a: 机械重构 (低风险，可立即开始)
+### M1.5a: 机械重构 (✅ 已完成)
 
-纯删代码 + 移字段，每步独立编译验证。
-
-- [ ] **消除双遍反编译** (§一 #2)
-  - 在并行 ForEach 中遇到 Create/PreCreate 时调 `extractFields`
-  - 删除 FieldDecl 串行循环
-  - 预建 `Dictionary<string, UndertaleCode>` 替代 `Seq.find` O(n)
-- [ ] **CodeIR 类型打散** (§一 #8)
-  - `CodeIR` 字段打散到 `ServerData`，删除 CodeIR 类型
+- [x] **消除双遍反编译** (§一 #2)
+  - 合并 extractFields 到并行 walkAST 循环，独立 try 块防止 walkAST 异常影响字段提取
+  - 删除 FieldDecl 串行循环 + `Seq.find` O(n) 查找
+  - ConcurrentDictionary + per-object lock 保证线程安全
+  - CodeEntries 按 name 排序保证确定性输出
+- [x] **CodeIR 类型打散** (§一 #8)
+  - CodeIR 类型删除，4 个字段提升到 ServerData + AnalysisContext
   - 删除死字段 `DataWinHash`、`ObjectIndex`
-  - `AnalysisContext.IR` 改为直接引用 ServerData 的字段
-- [ ] 验证：golden test 输出不变
+  - `build` 接受 4 个独立参数，`ctx.IR.X` → `ctx.X`
+- [x] 验证：golden test 12/12 通过，3 次连续运行稳定
 
 ### M1.5b: printExpr 按需化 + WrittenAst (架构变更，阻塞 M2)
 
