@@ -253,6 +253,12 @@ let build (ir: CodeIR) : AnalysisContext =
       EPOByTarget       = epoByTargetIdx
       EPByTypeSubtype   = epByTypeSubtype }
 
+/// Build AnalysisContext from a SlimIR by uplifting to CodeIR.
+/// WrittenExpr/ReadContext/ConditionContext will be None; ReturnExprs empty.
+/// Server-mode queries that need these should use AstQuery on-demand (M1).
+let buildFromSlim (slim: SlimIR) : AnalysisContext =
+    build (toCodeIR slim)
+
 // ── Shared entry resolution ───────────────────────────────────────
 
 /// Resolve the owner object name and event name for a code entry.

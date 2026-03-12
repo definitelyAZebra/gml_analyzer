@@ -392,11 +392,15 @@ let main argv =
                     r)
                 (fun _ r -> formatHybridVerify r)
 
+    | "server" :: dataWin :: _ ->
+        Server.run dataWin
+
     | _ ->
         eprintfn "GML Analyzer - Code Intelligence IR Tool"
         eprintfn ""
         eprintfn "Usage:"
         eprintfn "  gml_analyzer extract              <data.win>  [-o output/code_ir.json] [--dump-gml <dir>]"
+        eprintfn "  gml_analyzer server               <data.win>  — REPL mode (keeps AST cache in memory)"
         eprintfn "  gml_analyzer query                 <object>   [-i ir.json] [-o out] [--json/--html] [--depth N] [--summary] [--contracts] [--external-only]"
         eprintfn "  gml_analyzer callers               <script>   [-i ir.json] [-o out] [--json]"
         eprintfn "  gml_analyzer field-writes           <field>    [-i ir.json] [-o out] [--json]"

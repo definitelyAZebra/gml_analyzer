@@ -802,6 +802,364 @@ let rec private walkAST
 // The current code sets WrittenExpr=None in VariableNode; the AssignNode branch
 // must overwrite the last-added entry after walking the RHS. We do this below.
 
+// ══════════════════════════════════════════════════════════════════
+// ── Slim accumulator + walker (server mode) ──────────────────────
+// ══════════════════════════════════════════════════════════════════
+// AccumulatorSlim + walkASTSlim omit the printExpr-derived fields
+// (WrittenExpr, ReadContext, ConditionContext, ReturnExprs) since
+// the server mode keeps the AST cache and can print on demand.
+
+/// Slim accumulator — drops conditionStack, returnExprs, PatchLastWriteExpr, PatchReadsContext.
+[<AllowNullLiteral>]
+type private AccumulatorSlim() =
+    let varAccesses = ResizeArray<VarAccessSlim>()
+    let withBlocks = ResizeArray<WithBlock>()
+    let scriptCalls = ResizeArray<ScriptCall>()
+    let eventPerforms = ResizeArray<EventPerform>()
+    let eventPerformObjs = ResizeArray<EventPerformObject>()
+    let mutable hasEventInherited = false
+    let ancestorChecks = ResizeArray<string>()
+    let mutable currentLine = 0
+
+    member _.CurrentLine with get() = currentLine and set v = currentLine <- v
+
+    member _.AddVar(v: VarAccessSlim) = varAccesses.Add(v)
+    member _.AddWith(w) = withBlocks.Add(w)
+    member _.AddCall(c) = scriptCalls.Add(c)
+    member _.AddEP(e) = eventPerforms.Add(e)
+    member _.AddEPO(e) = eventPerformObjs.Add(e)
+    member _.SetEventInherited() = hasEventInherited <- true
+    member _.AddAncestorCheck(objName: string) = ancestorChecks.Add(objName)
+
+    member _.VarCount = varAccesses.Count
+
+    /// Patch instance-var accesses for a ds_map handle arg with the resolved string key.
+    member _.PatchDsMapKey(fromIdx: int, handleField: string, key: string) =
+        for i in fromIdx .. varAccesses.Count - 1 do
+            let va = varAccesses.[i]
+            if va.Field = handleField && va.DsMapKey.IsNone then
+                varAccesses.[i] <- { va with DsMapKey = Some key }
+
+    member _.ToCodeEntrySlim(name: string) : CodeEntrySlim = {
+        Name = name
+        VarAccesses = varAccesses |> Seq.toList
+        WithBlocks = withBlocks |> Seq.toList
+        ScriptCalls = scriptCalls |> Seq.toList
+        EventPerforms = eventPerforms |> Seq.toList
+        EventPerformObjects = eventPerformObjs |> Seq.toList
+        HasEventInherited = hasEventInherited
+        AncestorChecks = ancestorChecks |> Seq.distinct |> Seq.toList
+    }
+
+/// Slim walker — identical traversal logic to walkAST but:
+/// - Emits VarAccessSlim (no WrittenExpr/ReadContext/ConditionContext)
+/// - Skips PatchLastWriteExpr / PatchReadsContext
+/// - Skips condition context push/pop
+/// - Skips ReturnExprs collection
+/// - Only calls printExpr for WithBlock.TargetName fallback and EventPerformObject.ObjectName fallback
+let rec private walkASTSlim
+    (objIndexToName: Dictionary<int, string>)
+    (res: AssetResolver)
+    (userScriptNames: HashSet<string>)
+    (factoryHints: Map<string, int>)
+    (acc: AccumulatorSlim)
+    (lineMap: Dictionary<IBaseASTNode, int>)
+    (isAssignTarget: bool)
+    (withContext: (string * bool) option)
+    (callerObj: string option)
+    (currentScope: Dictionary<string, AssignNode> option)
+    (node: IBaseASTNode)
+    : unit =
+
+    if isNull (node :> obj) then () else
+
+    match lineMap.TryGetValue(node) with
+    | true, line -> acc.CurrentLine <- line
+    | _ -> ()
+
+    let walk (n: IBaseASTNode) = walkASTSlim objIndexToName res userScriptNames factoryHints acc lineMap false withContext callerObj currentScope n
+    let walkExpr (n: IExpressionNode) = walk (n :> IBaseASTNode)
+    let walkAssignExpr (n: IExpressionNode) =
+        walkASTSlim objIndexToName res userScriptNames factoryHints acc lineMap true withContext callerObj currentScope (n :> IBaseASTNode)
+
+    match node with
+    | :? WithLoopNode as wln ->
+        let target = wln.Target
+        let body = wln.Body
+
+        let resolvedWith, assetTypeName =
+            match target with
+            | :? AssetReferenceNode as ar when ar.AssetType = AssetType.Object ->
+                match res.LookupObject ar.AssetId with
+                | Some name -> Some name, Some "Object"
+                | None -> None, Some "Object"
+            | :? AssetReferenceNode as ar ->
+                let typStr = string ar.AssetType
+                let name =
+                    match ar.AssetType with
+                    | AssetType.Room -> res.LookupRoom ar.AssetId
+                    | _             -> None
+                match name with
+                | Some n -> Some n, Some typStr
+                | None   -> Some $"{typStr}[{ar.AssetId}]", Some typStr
+            | :? MacroValueNode as mv -> Some mv.ValueName, Some "Object"
+            | :? VariableNode as wv ->
+                match wv.Left with
+                | :? InstanceTypeNode as wi ->
+                    let iv = int wi.InstanceType
+                    if iv >= 0 then
+                        match objIndexToName.TryGetValue(iv) with
+                        | true, name -> Some name, Some "Object"
+                        | _ -> None, None
+                    else None, None
+                | _ ->
+                    let varName = wv.Variable.Name.Content
+                    match currentScope with
+                    | Some dict when dict.ContainsKey(varName) ->
+                        let assign = dict.[varName]
+                        match assign.Value with
+                        | :? AssetReferenceNode as ar when ar.AssetType = AssetType.Object ->
+                            match res.LookupObject ar.AssetId with
+                            | Some n -> Some n, Some "Object"
+                            | None -> None, None
+                        | :? MacroValueNode as mv -> Some mv.ValueName, Some "Object"
+                        | _ -> None, None
+                    | _ -> None, None
+            | :? FunctionCallNode as fc ->
+                let bareName =
+                    if fc.FunctionName.StartsWith("gml_GlobalScript_") then fc.FunctionName.["gml_GlobalScript_".Length..]
+                    elif fc.FunctionName.StartsWith("gml_Script_") then fc.FunctionName.["gml_Script_".Length..]
+                    else fc.FunctionName
+                let hintOpt =
+                    factoryHints.TryFind bareName
+                    |> Option.orElse (factoryHints.TryFind fc.FunctionName)
+                match hintOpt with
+                | Some objParamIdx when fc.Arguments.Count > objParamIdx ->
+                    match tryResolveObjectArg objIndexToName res fc.Arguments.[objParamIdx] with
+                    | Some name -> Some name, Some "Object"
+                    | None -> None, None
+                | _ -> None, None
+            | _ ->
+                let vp = target.GetType().GetProperty("Value")
+                if vp <> null then
+                    try
+                        let v = Convert.ToInt32(vp.GetValue(target))
+                        if v >= 0 then
+                            match objIndexToName.TryGetValue(v) with
+                            | true, name -> Some name, Some "Object"
+                            | _ -> None, None
+                        else None, None
+                    with _ -> None, None
+                else None, None
+
+        let wb : WithBlock = {
+            TargetKind = match resolvedWith with Some _ -> ResolvedObject | None -> UnresolvedExpr
+            TargetName =
+                match resolvedWith with
+                | Some name -> name
+                | None -> printExpr res target
+            TargetAssetType = assetTypeName
+            SourceLine = acc.CurrentLine
+        }
+        acc.AddWith(wb)
+
+        let isFactory =
+            match target with
+            | :? FunctionCallNode -> true
+            | _ -> false
+
+        walkExpr target
+        let bodyCtx =
+            match resolvedWith with
+            | Some name -> Some (name, isFactory)
+            | None -> withContext
+        walkASTSlim objIndexToName res userScriptNames factoryHints acc lineMap false bodyCtx callerObj currentScope (body :> IBaseASTNode)
+
+    | :? AssignNode as assign ->
+        walkAssignExpr assign.Variable
+        // Compound assignment: LHS is also read
+        if not (isNull assign.BinaryInstruction) then
+            match assign.Variable with
+            | :? VariableNode as compVar when isInstanceAccess compVar ->
+                let kind, targetObj, isInst = resolveAccess objIndexToName compVar withContext callerObj
+                if kind <> Unknown then
+                    acc.AddVar {
+                        Field = compVar.Variable.Name.Content
+                        IsWrite = false
+                        Kind = kind
+                        TargetObj = targetObj
+                        IsInstanceTarget = isInst
+                        DsMapKey = None
+                        SourceLine = acc.CurrentLine
+                    }
+            | _ -> ()
+        // Walk RHS (no PatchReadsContext / PatchLastWriteExpr)
+        walkExpr assign.Value
+
+    | :? FunctionCallNode as fcn ->
+        let fname = fcn.FunctionName
+
+        if fname = "event_inherited" then
+            acc.SetEventInherited()
+        elif fname = "event_perform" && fcn.Arguments.Count >= 2 then
+            acc.AddEP {
+                EventType = printEventArg res fcn.Arguments.[0]
+                EventSubtype = printEventArg res fcn.Arguments.[1]
+                SourceLine = acc.CurrentLine
+            }
+        elif fname = "event_user" && fcn.Arguments.Count >= 1 then
+            let nStr = printEventArg res fcn.Arguments.[0]
+            acc.AddEP {
+                EventType = "ev_other"
+                EventSubtype = $"ev_user{nStr}"
+                SourceLine = acc.CurrentLine
+            }
+        elif fname = "event_perform_object" && fcn.Arguments.Count >= 3 then
+            let objArg =
+                tryResolveObjectArg objIndexToName res fcn.Arguments.[0]
+                |> Option.defaultValue (printExpr res fcn.Arguments.[0])
+            acc.AddEPO {
+                ObjectName = objArg
+                EventType = printEventArg res fcn.Arguments.[1]
+                EventSubtype = printEventArg res fcn.Arguments.[2]
+                SourceLine = acc.CurrentLine
+            }
+        elif fname = "object_is_ancestor" && fcn.Arguments.Count >= 2 then
+            match tryResolveObjectArg objIndexToName res fcn.Arguments.[1] with
+            | Some name -> acc.AddAncestorCheck(name)
+            | None -> ()
+        elif fname = "variable_instance_set"
+             || fname = "variable_instance_get"
+             || fname = "variable_instance_exists" then
+            if fcn.Arguments.Count >= 2 then
+                match fcn.Arguments.[1] with
+                | :? StringNode as strArg ->
+                    acc.AddVar {
+                        Field = strArg.Value.Content
+                        IsWrite = (fname = "variable_instance_set")
+                        Kind = Unknown
+                        TargetObj = None
+                        IsInstanceTarget = false
+                        DsMapKey = None
+                        SourceLine = acc.CurrentLine
+                    }
+                | _ -> ()
+
+        acc.AddCall { CalleeName = fname; IsUserScript = userScriptNames.Contains fname; SourceLine = acc.CurrentLine; WithTarget = withContext |> Option.map fst }
+
+        let preArgCount = acc.VarCount
+        for arg in fcn.Arguments do
+            walkExpr arg
+        // No PatchReadsContext in slim mode
+
+        // DS mutation: synthesize a Write
+        match dsMutators.TryFind fname with
+        | Some mutArgIdx when fcn.Arguments.Count > mutArgIdx ->
+            match fcn.Arguments.[mutArgIdx] with
+            | :? VariableNode as mutVar when isInstanceAccess mutVar ->
+                let kind, targetObj, isInst = resolveAccess objIndexToName mutVar withContext callerObj
+                if kind <> Unknown then
+                    let dsKey =
+                        match dsKeyedOps.TryFind fname with
+                        | Some (_, keyIdx) when fcn.Arguments.Count > keyIdx ->
+                            tryExtractStringKey fcn.Arguments.[keyIdx]
+                        | _ -> None
+                    acc.AddVar {
+                        Field       = mutVar.Variable.Name.Content
+                        IsWrite     = true
+                        Kind        = kind
+                        TargetObj   = targetObj
+                        IsInstanceTarget = isInst
+                        DsMapKey    = dsKey
+                        SourceLine  = acc.CurrentLine
+                    }
+            | _ -> ()
+        | _ -> ()
+
+        // DS keyed operations: patch the handle VarAccess with resolved string key
+        match dsKeyedOps.TryFind fname with
+        | Some (handleIdx, keyIdx) when fcn.Arguments.Count > keyIdx ->
+            match tryExtractStringKey fcn.Arguments.[keyIdx] with
+            | Some key ->
+                match fcn.Arguments.[handleIdx] with
+                | :? VariableNode as handleVar when isInstanceAccess handleVar ->
+                    acc.PatchDsMapKey(preArgCount, handleVar.Variable.Name.Content, key)
+                | _ -> ()
+            | None -> ()
+        | _ -> ()
+
+        // DS traversal: mark handle as wildcard read (DsMapKey = "*")
+        match dsTraversalOps.TryFind fname with
+        | Some handleIdx when fcn.Arguments.Count > handleIdx ->
+            match fcn.Arguments.[handleIdx] with
+            | :? VariableNode as handleVar when isInstanceAccess handleVar ->
+                acc.PatchDsMapKey(preArgCount, handleVar.Variable.Name.Content, "*")
+            | _ -> ()
+        | _ -> ()
+
+    | :? VariableNode as varNode ->
+        if isInstanceAccess varNode then
+            let kind, targetObj, isInst = resolveAccess objIndexToName varNode withContext callerObj
+            if kind <> Unknown then
+                acc.AddVar {
+                    Field = varNode.Variable.Name.Content
+                    IsWrite = isAssignTarget
+                    Kind = kind
+                    TargetObj = targetObj
+                    IsInstanceTarget = isInst
+                    DsMapKey = None
+                    SourceLine = acc.CurrentLine
+                }
+
+    // ── Statement nodes: walk children, no condition context tracking ──
+
+    | :? IfNode as ifn ->
+        if not (isNull (ifn.Condition :> obj)) then
+            walkExpr ifn.Condition
+        if not (isNull ifn.TrueBlock) then
+            walk (ifn.TrueBlock :> IBaseASTNode)
+        if not (isNull ifn.ElseBlock) then
+            walk (ifn.ElseBlock :> IBaseASTNode)
+
+    | :? WhileLoopNode as whl ->
+        if not (isNull (whl.Condition :> obj)) then
+            walkExpr whl.Condition
+        walk (whl.Body :> IBaseASTNode)
+
+    | :? DoUntilLoopNode as dul ->
+        walk (dul.Body :> IBaseASTNode)
+        if not (isNull (dul.Condition :> obj)) then
+            walkExpr dul.Condition
+
+    | :? RepeatLoopNode as rl ->
+        if not (isNull (rl.TimesToRepeat :> obj)) then
+            walkExpr rl.TimesToRepeat
+        walk (rl.Body :> IBaseASTNode)
+
+    | :? ForLoopNode as fl ->
+        if not (isNull (fl.Initializer :> obj)) then walk (fl.Initializer :> IBaseASTNode)
+        if not (isNull (fl.Condition :> obj)) then walkExpr fl.Condition
+        if not (isNull (fl.Incrementor :> obj)) then walk (fl.Incrementor :> IBaseASTNode)
+        walk (fl.Body :> IBaseASTNode)
+
+    | :? ReturnNode as ret ->
+        if not (isNull (ret.Value :> obj)) then
+            walkExpr ret.Value
+        // No ReturnExprs collection in slim mode
+
+    | :? SwitchNode as sw ->
+        if not (isNull (sw.Expression :> obj)) then
+            walkExpr sw.Expression
+        walk (sw.Body :> IBaseASTNode)
+
+    | _ ->
+        for child in node.EnumerateChildren() do
+            let childScope =
+                match tryGetLocalAssignments child with
+                | Some d -> Some d
+                | None -> currentScope
+            walkASTSlim objIndexToName res userScriptNames factoryHints acc lineMap false withContext callerObj childScope child
+
 // ── Field extraction from Create events ───────────────────────────
 
 /// Extract field declarations from a block (and nested if-blocks).
@@ -1138,4 +1496,223 @@ let extractFromDataWin (dataWinPath: string) (factoryHints: Map<string, int>) (d
         CodeEntries = results |> Seq.toList
         FieldDecls = fieldDecls
         ObjectCodeMaps = objectCodeMaps |> Seq.toList
+    }
+
+// ══════════════════════════════════════════════════════════════════
+// ── Server mode initialization ───────────────────────────────────
+// ══════════════════════════════════════════════════════════════════
+
+/// Server-mode result: slim IR + AST cache + decompile context for on-demand queries.
+type ServerData = {
+    IR: SlimIR
+    /// code entry name → decompiled AST root.
+    AstCache: Dictionary<string, IStatementNode>
+    /// Shared decompile context (for ASTPrinter on-demand).
+    GlobalCtx: GlobalDecompileContext
+    DecompSettings: DecompileSettings
+    /// code entry name → code object (for creating per-entry DecompileContext).
+    CodeByName: Dictionary<string, UndertaleCode>
+}
+
+/// Load data.win and build the SlimIR + AST cache in a single pass.
+/// Uses walkASTSlim (no printExpr overhead for WrittenExpr/ReadContext/ConditionContext).
+let serverInit (dataWinPath: string) (factoryHints: Map<string, int>) (progress: string -> unit) : ServerData =
+    // ── Load data.win ─────────────────────────────────────────────
+    progress "Loading data.win..."
+    let data =
+        use stream = File.OpenRead(dataWinPath)
+        UndertaleIO.Read(
+            stream,
+            UndertaleReader.WarningHandlerDelegate(fun _ _ -> ()),
+            UndertaleReader.MessageHandlerDelegate(fun _ -> ()),
+            false
+        )
+    progress $"Loaded: {data.Code.Count} code entries, {data.GameObjects.Count} objects"
+
+    // ── Object hierarchy ──────────────────────────────────────────
+    progress "Building object hierarchy..."
+    let objIndexToName = Dictionary<int, string>()
+    let objects = ResizeArray<ObjectInfo>()
+
+    for i in 0 .. data.GameObjects.Count - 1 do
+        objIndexToName.[i] <- data.GameObjects.[i].Name.Content
+
+    let childrenMap = Dictionary<string, ResizeArray<string>>()
+    for obj in data.GameObjects do
+        let name = obj.Name.Content
+        if not (isNull obj.ParentId) then
+            let pName = obj.ParentId.Name.Content
+            if not (childrenMap.ContainsKey pName) then
+                childrenMap.[pName] <- ResizeArray()
+            childrenMap.[pName].Add(name)
+
+    for i in 0 .. data.GameObjects.Count - 1 do
+        let obj = data.GameObjects.[i]
+        let name = obj.Name.Content
+        objects.Add {
+            Name = name
+            Index = i
+            Parent =
+                if not (isNull obj.ParentId) then Some (obj.ParentId.Name.Content)
+                else None
+            Children =
+                match childrenMap.TryGetValue(name) with
+                | true, ch -> ch |> Seq.toList
+                | _ -> []
+        }
+
+    // ── Asset resolver ──────────────────────────────────────────────
+    let inline makeNameLookup (list: System.Collections.Generic.IList<'T>) (getName: 'T -> string) =
+        fun (i: int) ->
+            if i >= 0 && i < list.Count then Some (getName list.[i])
+            else None
+    let res : AssetResolver = {
+        LookupObject = fun i ->
+            if i >= 0 && i < data.GameObjects.Count then
+                Some data.GameObjects.[i].Name.Content
+            else None
+        LookupSprite = makeNameLookup data.Sprites (fun s -> s.Name.Content)
+        LookupSound  = makeNameLookup data.Sounds  (fun s -> s.Name.Content)
+        LookupRoom   = makeNameLookup data.Rooms   (fun r -> r.Name.Content)
+        LookupFont   = makeNameLookup data.Fonts   (fun f -> f.Name.Content)
+        LookupScript = makeNameLookup data.Scripts (fun s -> s.Name.Content)
+    }
+
+    // ── Object → code entry mapping ───────────────────────────────
+    progress "Mapping objects to code entries..."
+    let objectCodeMaps = ResizeArray<ObjectCodeMap>()
+
+    for obj in data.GameObjects do
+        let entries = ResizeArray<EventEntry>()
+        for evtIdx in 0 .. obj.Events.Count - 1 do
+            for evt in obj.Events.[evtIdx] do
+                let eName = eventName evtIdx evt.EventSubtype
+                for action in evt.Actions do
+                    if not (isNull action.CodeId) then
+                        entries.Add {
+                            EventName = eName
+                            CodeEntryName = action.CodeId.Name.Content
+                        }
+        if entries.Count > 0 then
+            objectCodeMaps.Add {
+                ObjectName = obj.Name.Content
+                Events = entries |> Seq.toList
+            }
+
+    // ── Decompiler context ────────────────────────────────────────
+    let globalCtx = GlobalDecompileContext(data)
+    let decompSettings = DecompileSettings()
+
+    let userScriptNames =
+        data.Code
+        |> Seq.map (fun c ->
+            let full = c.Name.Content
+            let bare =
+                if full.StartsWith("gml_GlobalScript_") then full.["gml_GlobalScript_".Length..]
+                elif full.StartsWith("gml_Script_") then full.["gml_Script_".Length..]
+                else full
+            [| full; bare |])
+        |> Seq.concat
+        |> HashSet
+
+    // ── Field declarations (from ASTs) ────────────────────────────
+    progress "Extracting field declarations..."
+    let allFields = Dictionary<string, Dictionary<string, FieldDecl>>()
+
+    for objCodeMap in objectCodeMaps do
+        let objName = objCodeMap.ObjectName
+        for entry in objCodeMap.Events do
+            let isCreate =
+                entry.EventName.StartsWith("Create")
+                || entry.EventName.StartsWith("PreCreate")
+            let code = data.Code |> Seq.find (fun c -> c.Name.Content = entry.CodeEntryName)
+            try
+                let ctx = DecompileContext(globalCtx, code, decompSettings)
+                let ast = ctx.DecompileToAST()
+                match ast with
+                | :? BlockNode as blk ->
+                    if not (allFields.ContainsKey objName) then
+                        allFields.[objName] <- Dictionary()
+                    extractFields res objName entry.EventName isCreate allFields.[objName] blk
+                | _ -> ()
+            with _ -> ()
+
+    let fieldDecls =
+        allFields
+        |> Seq.collect (fun kv -> kv.Value.Values)
+        |> Seq.toList
+
+    progress $"  {fieldDecls.Length} field declarations across {allFields.Count} objects"
+
+    // ── Single-pass: decompile all code entries → AST cache + slim walk ──
+    progress "Decompiling and walking all code entries..."
+    let codeEntries = data.Code |> Seq.toArray
+    progress $"  {codeEntries.Length} code entries to process"
+
+    let codeToObject = Dictionary<string, string>()
+    for ocm in objectCodeMaps do
+        for ev in ocm.Events do
+            codeToObject.[ev.CodeEntryName] <- ocm.ObjectName
+
+    let astCache = ConcurrentDictionary<string, IStatementNode>()
+    let codeByName = ConcurrentDictionary<string, UndertaleCode>()
+    let results = ConcurrentBag<CodeEntrySlim>()
+    let mutable progressCount = 0
+
+    Parallel.ForEach(
+        codeEntries,
+        ParallelOptions(MaxDegreeOfParallelism = Environment.ProcessorCount),
+        fun (code: UndertaleCode) ->
+            let name = code.Name.Content
+            try
+                let ctx = DecompileContext(globalCtx, code, decompSettings)
+                let ast = ctx.DecompileToAST()
+
+                // Cache the AST for on-demand queries
+                astCache.[name] <- ast
+                codeByName.[name] <- code
+
+                // Print AST to populate line map
+                let printer = ASTPrinter(ctx)
+                ast.Print(printer)
+                let lineMap = printer.NodeLineMap
+
+                // Slim walk
+                let acc = AccumulatorSlim()
+                let callerObj =
+                    match codeToObject.TryGetValue(name) with
+                    | true, n -> Some n
+                    | _ -> None
+                walkASTSlim objIndexToName res userScriptNames factoryHints acc lineMap false (None: (string * bool) option) callerObj None (ast :> IBaseASTNode)
+                let ir = acc.ToCodeEntrySlim(name)
+                if ir.VarAccesses.Length > 0
+                   || ir.WithBlocks.Length > 0
+                   || ir.ScriptCalls.Length > 0
+                   || ir.EventPerforms.Length > 0
+                   || ir.EventPerformObjects.Length > 0
+                   || ir.HasEventInherited then
+                    results.Add(ir)
+            with _ -> ()
+
+            let p = System.Threading.Interlocked.Increment(&progressCount)
+            if p % 2000 = 0 then
+                progress $"  {p}/{codeEntries.Length}"
+    ) |> ignore
+
+    progress $"  Done: {results.Count} code entries with data, {astCache.Count} ASTs cached"
+
+    let slimIR : SlimIR = {
+        Objects = objects |> Seq.toList
+        ObjectIndex = objects |> Seq.map (fun o -> o.Name, o.Index) |> Map.ofSeq
+        CodeEntries = results |> Seq.toList
+        FieldDecls = fieldDecls
+        ObjectCodeMaps = objectCodeMaps |> Seq.toList
+    }
+
+    {
+        IR = slimIR
+        AstCache = Dictionary(astCache)
+        GlobalCtx = globalCtx
+        DecompSettings = decompSettings
+        CodeByName = Dictionary(codeByName)
     }
