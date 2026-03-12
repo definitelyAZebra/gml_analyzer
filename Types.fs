@@ -56,20 +56,6 @@ type VarAccess = {
     SourceLine: int
 }
 
-// ── Slim variable access (server mode — no string expressions) ────
-
-/// A lightweight VarAccess without the printExpr-derived string fields.
-/// Used by server mode where the AST cache provides on-demand expression printing.
-type VarAccessSlim = {
-    Field: string
-    IsWrite: bool
-    Kind: AccessKind
-    TargetObj: string option
-    IsInstanceTarget: bool
-    DsMapKey: string option
-    SourceLine: int
-}
-
 // ── With block ────────────────────────────────────────────────────
 
 /// A with() block's target resolution result.
@@ -146,22 +132,6 @@ type CodeEntryIR = {
     /// Distinct return expressions found in this code entry (for cross-procedure provenance).
     ReturnExprs: string list
     /// Parent object names checked via object_is_ancestor(_, parent) — type dispatch patterns.
-    AncestorChecks: string list
-}
-
-// ── Slim code entry (server mode) ─────────────────────────────────
-
-/// Lightweight CodeEntryIR without printExpr-derived fields (WrittenExpr,
-/// ReadContext, ConditionContext, ReturnExprs).  Used by server mode where
-/// the AST cache can provide these on demand via ASTPrinter.
-type CodeEntrySlim = {
-    Name: string
-    VarAccesses: VarAccessSlim list
-    WithBlocks: WithBlock list
-    ScriptCalls: ScriptCall list
-    EventPerforms: EventPerform list
-    EventPerformObjects: EventPerformObject list
-    HasEventInherited: bool
     AncestorChecks: string list
 }
 
@@ -295,51 +265,4 @@ type CodeIR = {
     ObjectCodeMaps: ObjectCodeMap list
 }
 
-/// Server-mode IR — lightweight facts without printExpr-derived strings.
-/// The AST cache (held in ServerContext) provides on-demand expression printing.
-type SlimIR = {
-    Objects: ObjectInfo list
-    ObjectIndex: Map<string, int>
-    CodeEntries: CodeEntrySlim list
-    FieldDecls: FieldDecl list
-    ObjectCodeMaps: ObjectCodeMap list
-}
 
-// ── Slim → full uplift (M0 compatibility bridge) ──────────────────
-
-/// Uplift VarAccessSlim to VarAccess with None for string fields.
-let toVarAccess (va: VarAccessSlim) : VarAccess = {
-    Field = va.Field
-    IsWrite = va.IsWrite
-    Kind = va.Kind
-    TargetObj = va.TargetObj
-    IsInstanceTarget = va.IsInstanceTarget
-    WrittenExpr = None
-    ReadContext = None
-    DsMapKey = va.DsMapKey
-    ConditionContext = None
-    SourceLine = va.SourceLine
-}
-
-/// Uplift CodeEntrySlim to CodeEntryIR with empty ReturnExprs.
-let toCodeEntryIR (ce: CodeEntrySlim) : CodeEntryIR = {
-    Name = ce.Name
-    VarAccesses = ce.VarAccesses |> List.map toVarAccess
-    WithBlocks = ce.WithBlocks
-    ScriptCalls = ce.ScriptCalls
-    EventPerforms = ce.EventPerforms
-    EventPerformObjects = ce.EventPerformObjects
-    HasEventInherited = ce.HasEventInherited
-    ReturnExprs = []
-    AncestorChecks = ce.AncestorChecks
-}
-
-/// Uplift SlimIR to CodeIR for use with existing Analysis.build.
-let toCodeIR (slim: SlimIR) : CodeIR = {
-    DataWinHash = ""
-    Objects = slim.Objects
-    ObjectIndex = slim.ObjectIndex
-    CodeEntries = slim.CodeEntries |> List.map toCodeEntryIR
-    FieldDecls = slim.FieldDecls
-    ObjectCodeMaps = slim.ObjectCodeMaps
-}
