@@ -288,14 +288,20 @@ Server 模式下 `printExpr` 可直接删除（~100 行），按需调用 `ASTPr
   - `build` 接受 4 个独立参数，`ctx.IR.X` → `ctx.X`
 - [x] 验证：golden test 12/12 通过，3 次连续运行稳定
 
-### M1.5b: printExpr 按需化 + WrittenAst (架构变更，阻塞 M2)
+### M1.5b: WrittenAst + AST 引用存储 (架构变更，阻塞 M2)
 
-- [ ] VarAccess 新增 `WrittenAst: IExpressionNode option`
-- [ ] walkAST 中 8/11 处 printExpr 调用改为保留 AST 节点引用
-- [ ] WrittenExpr / ReadContext / ConditionContext 改为查询时按需生成
-  - 方案: lazy property (VarAccess 持有 AST ref，首次读时 print)
-- [ ] AssetResolver 推迟到按需查询时构建
-- [ ] 验证：golden test 输出 bit-identical，serverInit 内存下降
+- [x] VarAccess 新增 `WrittenAst: IExpressionNode option`
+- [x] VarAccess 新增 `ReadAst: IExpressionNode option`
+- [x] VarAccess 新增 `ConditionAst: (IExpressionNode * bool) option`
+- [x] walkAST 11 处 printExpr 调用同时存储 AST 节点引用
+  - Accumulator.PatchLastWrite/PatchReads 同步设置 string + AST
+  - conditionStack 同步维护 string 和 (node, negated) 两套栈
+- [x] AssetResolver / printExpr 改为 public，Resolver 存入 ServerData
+- [x] Analysis.resolveVarAccess: 从 AST ref 按需生成 string 的工具函数 (供 M2)
+- [x] 验证：golden test 12/12 通过，3 次连续运行稳定
+- [ ] printExpr 按需化 (移除 walkAST 中的 string 计算，改用 Analysis.resolveVarAccess)
+  - 推迟原因：需先排查 data.win 版本变更引起的 baseline 差异
+  - 基础设施已就绪 (resolveVarAccess + public printExpr + Resolver in ServerData)
 
 ### M2: AST 级分析增强 (第三节 + docs/HYBRID_ANALYSIS_REVIEW G13)
 
@@ -320,14 +326,17 @@ Server 模式下 `printExpr` 可直接删除（~100 行），按需调用 `ASTPr
 
 ---
 
-## 六、审查笔记 (2026-03-12)
+## 六、审查笔记 (2026-03-12, updated 2026-03-13)
 
 ### 当前状态
 
 - ✅ 常驻进程 + AST 缓存 → M2 的必要前提已就绪
-- ❌ §一 8 项简化只完成 2 项（序列化层 + GML dump）
+- ✅ M1.5a 完成：CodeIR 删除，dual decompilation 消除
+- ✅ M1.5b 完成：VarAccess 持有 WrittenAst/ReadAst/ConditionAst
+- ✅ AssetResolver / printExpr 已 public，Resolver 存入 ServerData
+- ✅ Analysis.resolveVarAccess 供 M2 按需解析使用
+- ⚠️ serverInit 仍在 walkAST 中计算 string (printExpr on-demand 推迟)
 - ❌ ServerData.AstCache / GlobalCtx / CodeByName / DecompSettings **未被任何查询使用**
-- ❌ serverInit 仍然对 31000 个 entry 跑完整 printExpr，启动性能与批量模式无异
 
 ### M1.5 拆分理由
 
@@ -337,17 +346,19 @@ M1.5a（机械重构）和 M1.5b（架构变更）无依赖关系，拆开后：
 
 ### WrittenAst 设计决策
 
-`WrittenAst: IExpressionNode option` 在 M1.5b 中加入 VarAccess：
+VarAccess 在 M1.5b 中新增三个 AST 引用字段：
 
 ```fsharp
 type VarAccess = {
     ...
-    WrittenAst: IExpressionNode option   // 直接保留 AST 引用，8 字节指针
-    // WrittenExpr / ReadContext / ConditionContext 改为按需生成
+    WrittenAst: IExpressionNode option           // 赋值 RHS 的 AST 节点
+    ReadAst: IExpressionNode option              // 读取上下文的 AST 节点
+    ConditionAst: (IExpressionNode * bool) option // 条件 AST + 取反标志
 }
 ```
 
 AstQuery 反向查找是反模式（把信息丢掉再找回来），直接持有引用更简单。
+当前同时保留 string 和 AST 字段（双写），M2 可直接使用 AST 进行分类/比较。
 
 ### 验证策略
 

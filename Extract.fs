@@ -44,7 +44,7 @@ let private builtinExclude =
 
 /// Provides human-readable asset names by index for each asset category.
 /// Built once from data.win and passed into printExpr / inferType.
-type private AssetResolver = {
+type AssetResolver = {
     LookupObject:   int -> string option
     LookupSprite:   int -> string option
     LookupSound:    int -> string option
@@ -55,7 +55,7 @@ type private AssetResolver = {
 
 /// Print an expression node to a human-readable string (for default values / WrittenExpr).
 /// Uses AssetResolver to substitute asset indices with their names.
-let rec private printExpr (res: AssetResolver) (expr: IExpressionNode) : string =
+let rec printExpr (res: AssetResolver) (expr: IExpressionNode) : string =
     let p = printExpr res
     match expr with
     | null -> "null"
@@ -198,19 +198,28 @@ type private Accumulator() =
     let ancestorChecks = ResizeArray<string>()
     let mutable currentLine = 0
     let conditionStack = ResizeArray<string>()
+    let conditionAstStack = ResizeArray<IExpressionNode * bool>()
 
     /// Current source line number (from ASTPrinter.NodeLineMap).
     member _.CurrentLine with get() = currentLine and set v = currentLine <- v
 
     /// Push a condition context (entering an if/while/etc. body).
-    member _.PushCondition(cond: string) = conditionStack.Add(cond)
+    member _.PushCondition(cond: string, condAst: IExpressionNode, negated: bool) =
+        conditionStack.Add(cond)
+        conditionAstStack.Add(condAst, negated)
     /// Pop the innermost condition context.
     member _.PopCondition() =
         if conditionStack.Count > 0 then
             conditionStack.RemoveAt(conditionStack.Count - 1)
-    /// Current innermost condition, or None if unconditional.
+        if conditionAstStack.Count > 0 then
+            conditionAstStack.RemoveAt(conditionAstStack.Count - 1)
+    /// Current innermost condition string, or None if unconditional.
     member _.CurrentCondition =
         if conditionStack.Count > 0 then Some conditionStack.[conditionStack.Count - 1]
+        else None
+    /// Current innermost condition AST node + negation flag, or None if unconditional.
+    member _.CurrentConditionAst =
+        if conditionAstStack.Count > 0 then Some conditionAstStack.[conditionAstStack.Count - 1]
         else None
 
     member _.AddVar(v) = varAccesses.Add(v)
@@ -225,23 +234,23 @@ type private Accumulator() =
     member _.VarCount = varAccesses.Count
 
     /// After walking the RHS of an assignment, patch the last recorded write
-    /// access (which was added when the LHS VariableNode was visited) with
-    /// the human-readable expression string of the value being assigned.
-    member _.PatchLastWriteExpr(expr: string) =
+    /// access with the human-readable expression string and AST node of the
+    /// value being assigned.
+    member _.PatchLastWrite(expr: string, ast: IExpressionNode) =
         let mutable i = varAccesses.Count - 1
         // Scan backwards because a compound assign may have inserted a read first
         while i >= 0 && not varAccesses.[i].IsWrite do
             i <- i - 1
         if i >= 0 then
-            varAccesses.[i] <- { varAccesses.[i] with WrittenExpr = Some expr }
+            varAccesses.[i] <- { varAccesses.[i] with WrittenExpr = Some expr; WrittenAst = Some ast }
 
     /// Patch all read accesses added since index `fromIdx` that have no ReadContext yet.
     /// Uses the innermost context (first setter wins) so nested calls get the precise call.
-    member _.PatchReadsContext(fromIdx: int, ctx: string) =
+    member _.PatchReads(fromIdx: int, ctx: string, ast: IExpressionNode) =
         for i in fromIdx .. varAccesses.Count - 1 do
             let va = varAccesses.[i]
             if not va.IsWrite && va.ReadContext.IsNone then
-                varAccesses.[i] <- { va with ReadContext = Some ctx }
+                varAccesses.[i] <- { va with ReadContext = Some ctx; ReadAst = Some ast }
 
     /// Patch instance-var accesses for a ds_map handle arg with the resolved string key.
     /// Scans from `fromIdx` to current end, setting DsMapKey on any VarAccess whose Field
@@ -563,9 +572,12 @@ let rec private walkAST
                         TargetObj = targetObj
                         IsInstanceTarget = isInst
                         WrittenExpr = None
+                        WrittenAst = None
                         ReadContext = None
+                        ReadAst = None
                         DsMapKey = None
                         ConditionContext = acc.CurrentCondition
+                        ConditionAst = acc.CurrentConditionAst
                         SourceLine = acc.CurrentLine
                     }
             | _ -> ()
@@ -574,11 +586,11 @@ let rec private walkAST
         walkExpr assign.Value
         // Compute RHS string once; reuse for both ReadContext patch and WrittenExpr patch.
         let rhsStr = printExpr res assign.Value
-        acc.PatchReadsContext(preRhsCount, rhsStr)
-        // Back-fill WrittenExpr on the LHS variable access.
+        acc.PatchReads(preRhsCount, rhsStr, assign.Value)
+        // Back-fill WrittenExpr + WrittenAst on the LHS variable access.
         match assign.Variable with
         | :? VariableNode as lhsVar when isInstanceAccess lhsVar ->
-            acc.PatchLastWriteExpr(rhsStr)
+            acc.PatchLastWrite(rhsStr, assign.Value)
         | _ -> ()
 
     | :? FunctionCallNode as fcn ->
@@ -619,10 +631,10 @@ let rec private walkAST
             if fcn.Arguments.Count >= 2 then
                 match fcn.Arguments.[1] with
                 | :? StringNode as strArg ->
-                    let writtenExpr =
+                    let writtenExpr, writtenAst =
                         if fname = "variable_instance_set" && fcn.Arguments.Count >= 3
-                        then Some (printExpr res fcn.Arguments.[2])
-                        else None
+                        then Some (printExpr res fcn.Arguments.[2]), Some (fcn.Arguments.[2])
+                        else None, None
                     acc.AddVar {
                         Field = strArg.Value.Content
                         IsWrite = (fname = "variable_instance_set")
@@ -630,9 +642,12 @@ let rec private walkAST
                         TargetObj = None
                         IsInstanceTarget = false
                         WrittenExpr = writtenExpr
+                        WrittenAst = writtenAst
                         ReadContext = None
+                        ReadAst = None
                         DsMapKey = None
                         ConditionContext = acc.CurrentCondition
+                        ConditionAst = acc.CurrentConditionAst
                         SourceLine = acc.CurrentLine
                     }
                 | _ -> ()
@@ -640,12 +655,13 @@ let rec private walkAST
         acc.AddCall { CalleeName = fname; IsUserScript = userScriptNames.Contains fname; SourceLine = acc.CurrentLine; WithTarget = withContext |> Option.map fst }
 
         // Snapshot before walking arguments so we can annotate all reads with this call as context.
-        // PatchReadsContext uses first-setter-wins, so nested calls retain the inner (more precise) context.
+        // PatchReads uses first-setter-wins, so nested calls retain the inner (more precise) context.
         let preArgCount = acc.VarCount
         for arg in fcn.Arguments do
             walkExpr arg
-        let callCtx = printExpr res (fcn :> IExpressionNode)
-        acc.PatchReadsContext(preArgCount, callCtx)
+        let callAst = fcn :> IExpressionNode
+        let callCtx = printExpr res callAst
+        acc.PatchReads(preArgCount, callCtx, callAst)
 
         // DS mutation: if a self/instance field is the handle argument, synthesize a Write.
         // e.g. ds_map_replace(self.data, "Name", v) → extra Write on 'data'
@@ -667,9 +683,12 @@ let rec private walkAST
                         TargetObj   = targetObj
                         IsInstanceTarget = isInst
                         WrittenExpr = Some $"via {callCtx}"
+                        WrittenAst  = Some callAst
                         ReadContext = None
+                        ReadAst     = None
                         DsMapKey    = dsKey
                         ConditionContext = acc.CurrentCondition
+                        ConditionAst = acc.CurrentConditionAst
                         SourceLine  = acc.CurrentLine
                     }
             | _ -> ()
@@ -702,7 +721,7 @@ let rec private walkAST
         if isInstanceAccess varNode then
             let kind, targetObj, isInst = resolveAccess objIndexToName varNode withContext callerObj
             if kind <> Unknown then
-                // WrittenExpr / ReadContext are patched after-the-fact by the parent
+                // WrittenAst / ReadAst are patched after-the-fact by the parent
                 // AssignNode / FunctionCallNode handler once the full expression is available.
                 acc.AddVar {
                     Field = varNode.Variable.Name.Content
@@ -711,9 +730,12 @@ let rec private walkAST
                     TargetObj = targetObj
                     IsInstanceTarget = isInst
                     WrittenExpr = None
+                    WrittenAst = None
                     ReadContext = None
+                    ReadAst = None
                     DsMapKey = None
                     ConditionContext = acc.CurrentCondition
+                    ConditionAst = acc.CurrentConditionAst
                     SourceLine = acc.CurrentLine
                 }
 
@@ -727,15 +749,15 @@ let rec private walkAST
                 let preCount = acc.VarCount
                 walkExpr ifn.Condition
                 let s = printExpr res ifn.Condition
-                acc.PatchReadsContext(preCount, s)
+                acc.PatchReads(preCount, s, ifn.Condition)
                 s
             else "(?)"
         if not (isNull ifn.TrueBlock) then
-            acc.PushCondition(condStr)
+            acc.PushCondition(condStr, ifn.Condition, false)
             walk (ifn.TrueBlock :> IBaseASTNode)
             acc.PopCondition()
         if not (isNull ifn.ElseBlock) then
-            acc.PushCondition("!" + condStr)
+            acc.PushCondition("!" + condStr, ifn.Condition, true)
             walk (ifn.ElseBlock :> IBaseASTNode)
             acc.PopCondition()
 
@@ -743,7 +765,7 @@ let rec private walkAST
         if not (isNull (whl.Condition :> obj)) then
             let preCount = acc.VarCount
             walkExpr whl.Condition
-            acc.PatchReadsContext(preCount, printExpr res whl.Condition)
+            acc.PatchReads(preCount, printExpr res whl.Condition, whl.Condition)
         walk (whl.Body :> IBaseASTNode)
 
     | :? DoUntilLoopNode as dul ->
@@ -751,13 +773,13 @@ let rec private walkAST
         if not (isNull (dul.Condition :> obj)) then
             let preCount = acc.VarCount
             walkExpr dul.Condition
-            acc.PatchReadsContext(preCount, printExpr res dul.Condition)
+            acc.PatchReads(preCount, printExpr res dul.Condition, dul.Condition)
 
     | :? RepeatLoopNode as rl ->
         if not (isNull (rl.TimesToRepeat :> obj)) then
             let preCount = acc.VarCount
             walkExpr rl.TimesToRepeat
-            acc.PatchReadsContext(preCount, printExpr res rl.TimesToRepeat)
+            acc.PatchReads(preCount, printExpr res rl.TimesToRepeat, rl.TimesToRepeat)
         walk (rl.Body :> IBaseASTNode)
 
     | :? ForLoopNode as fl ->
@@ -765,7 +787,7 @@ let rec private walkAST
         if not (isNull (fl.Condition :> obj)) then
             let preCount = acc.VarCount
             walkExpr fl.Condition
-            acc.PatchReadsContext(preCount, printExpr res fl.Condition)
+            acc.PatchReads(preCount, printExpr res fl.Condition, fl.Condition)
         if not (isNull (fl.Incrementor :> obj)) then walk (fl.Incrementor :> IBaseASTNode)
         walk (fl.Body :> IBaseASTNode)
 
@@ -774,14 +796,14 @@ let rec private walkAST
             let preCount = acc.VarCount
             walkExpr ret.Value
             let retStr = printExpr res ret.Value
-            acc.PatchReadsContext(preCount, retStr)
+            acc.PatchReads(preCount, retStr, ret.Value)
             acc.AddReturn(retStr)
 
     | :? SwitchNode as sw ->
         if not (isNull (sw.Expression :> obj)) then
             let preCount = acc.VarCount
             walkExpr sw.Expression
-            acc.PatchReadsContext(preCount, printExpr res sw.Expression)
+            acc.PatchReads(preCount, printExpr res sw.Expression, sw.Expression)
         walk (sw.Body :> IBaseASTNode)
 
     | _ ->
@@ -859,6 +881,8 @@ type ServerData = {
     DecompSettings: DecompileSettings
     /// code entry name → code object (for creating per-entry DecompileContext).
     CodeByName: Dictionary<string, UndertaleCode>
+    /// Asset name resolver for on-demand printExpr at query time.
+    Resolver: AssetResolver
 }
 
 /// Load data.win and build the full CodeIR + AST cache in a single pass.
@@ -1058,4 +1082,5 @@ let serverInit (dataWinPath: string) (factoryHints: Map<string, int>) (progress:
         GlobalCtx = globalCtx
         DecompSettings = decompSettings
         CodeByName = Dictionary(codeByName)
+        Resolver = res
     }

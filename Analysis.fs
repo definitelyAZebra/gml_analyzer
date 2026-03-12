@@ -6,6 +6,7 @@ module GmlAnalyzer.Analysis
 
 open System.Collections.Generic
 open GmlAnalyzer.Types
+open GmlAnalyzer.Extract
 
 // ── Shared utility ────────────────────────────────────────────────
 
@@ -21,6 +22,24 @@ let resolveCallee (entryIndex: Map<string, CodeEntryIR>) (calleeName: string) : 
       $"gml_GlobalScript_{baseName}"
       $"gml_Script_{baseName}" ]
     |> List.tryFind (fun n -> entryIndex.ContainsKey n)
+
+// ── AST → string resolution ───────────────────────────────────────
+
+/// Resolve deferred AST references in a VarAccess to human-readable strings.
+/// Available for future on-demand resolution when printExpr calls are deferred.
+let resolveVarAccess (res: AssetResolver) (va: VarAccess) =
+    { va with
+        WrittenExpr =
+            va.WrittenExpr
+            |> Option.orElseWith (fun () -> va.WrittenAst |> Option.map (printExpr res))
+        ReadContext =
+            va.ReadContext
+            |> Option.orElseWith (fun () -> va.ReadAst |> Option.map (printExpr res))
+        ConditionContext =
+            va.ConditionContext
+            |> Option.orElseWith (fun () -> va.ConditionAst |> Option.map (fun (ast, neg) ->
+                let s = printExpr res ast
+                if neg then "!" + s else s)) }
 
 // ── AnalysisContext ───────────────────────────────────────────────
 

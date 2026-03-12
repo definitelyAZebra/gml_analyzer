@@ -5,6 +5,7 @@
 module GmlAnalyzer.Types
 
 open System.Text.Json.Serialization
+open Underanalyzer.Decompiler.AST
 
 // ── Object Hierarchy ──────────────────────────────────────────────
 
@@ -42,9 +43,13 @@ type VarAccess = {
     IsInstanceTarget: bool
     /// For IsWrite=true: printExpr of the assigned value (e.g. "spr_hero", "0", "ds_list_create()").
     WrittenExpr: string option
+    /// For IsWrite=true: the AST node of the assigned value. Enables AST-level analysis (M2).
+    WrittenAst: IExpressionNode option
     /// For IsWrite=false: the innermost expression this field participates in as a read
     /// (e.g. the full function call "someFunc(field, other)", or the RHS "field + 1").
     ReadContext: string option
+    /// The AST node of the read context expression (function call, assignment RHS, condition, etc.).
+    ReadAst: IExpressionNode option
     /// For ds_map/ds_list keyed operations: the string literal key if statically resolvable.
     /// e.g. ds_map_find_value(data, "Duration") → DsMapKey = Some "Duration"
     DsMapKey: string option
@@ -52,6 +57,9 @@ type VarAccess = {
     /// e.g. "(is_weapon)" when inside `if (is_weapon) { ... }`.
     /// None when the access is unconditional.
     ConditionContext: string option
+    /// The AST node of the innermost condition, with negation flag.
+    /// (node, is_negated) — is_negated is true when inside else-branch.
+    ConditionAst: (IExpressionNode * bool) option
     /// 1-based line number in the decompiled GML source. 0 if unknown.
     SourceLine: int
 }
@@ -248,5 +256,3 @@ type FactoryHint = {
 }
 
 // (CodeIR deleted in M1.5a — fields promoted into ServerData / AnalysisContext)
-
-
