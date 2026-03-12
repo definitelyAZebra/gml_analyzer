@@ -37,27 +37,15 @@
 
 活 AST 不只是"一样的功能更快"——它解锁了之前根本做不到或严重降级的分析。
 
-### 1. WriteFidelity：字符串相等 → AST 同构比较
+### 1. WriteFidelity：字符串相等 → AST 同构比较 ✅ M2
 
-**当前问题**：`classifyFidelity` 用 `string option` 比较 WrittenExpr。
+**已解决** (`e7398eb`): `classifyFidelity` 现在优先使用 `AstCompare.astEqual` 进行 AST 结构比较，
+仅在 AST 不可用时回退到 string 比较。WriteDetail 新增 `WrittenAst` 字段，从 VarAccess 直接传递。
 
-```
-parent 写: field = 2 + 2     → WrittenExpr = "2 + 2"
-child  写: field = 4         → WrittenExpr = "4"
-→ 判定: ExprDiffers ❌ (其实语义等价)
-
-parent 写: field = spr_hero  → WrittenExpr = "spr_hero"
-child  写: field = spr_hero  → WrittenExpr = "spr_hero"
-→ 判定: Match ✅ (碰巧字符串一样)
-```
-
-准确率约 60%。"via " 前缀的 normExpr strip 也是脆弱的字符串 hack。
-
-**AST 增强**：直接比较 AST 节点结构。
-- `Int32Node(4)` ≡ `Int32Node(4)` → Match
-- `BinaryNode(+, Int32(2), Int32(2))` vs `Int32Node(4)` → 可检测为常量折叠等价
-- `AssetReferenceNode(Sprite, 42)` ≡ `AssetReferenceNode(Sprite, 42)` → 精确 Match（不依赖名称解析）
-- 消除 "via " 前缀 hack——直接比较 ds_map 操作的 AST 结构
+- `Int32Node(4)` ≡ `Int32Node(4)` → Match ✅
+- `BooleanNode(false)` ≡ `Int32Node(0)` → 语义等价 ✅
+- `AssetReferenceNode(Sprite, 42)` 按 `(AssetType, AssetId)` 精确比较，不依赖名称解析 ✅
+- String fallback 仍保留 `normExpr` hack 作为降级路径
 
 ### 2. Provenance：消除人工 Registry Hints
 
@@ -79,36 +67,30 @@ WrittenExpr = "scr_item_get_asset(\"sword\", 3)"
 - **自动推断 registry pattern**：检测 "函数内部 ds_map_find_value(global.xxx, arg[0])" 模式，无需人工标注
 - Registry hints 从 **必需** 降级为 **可选覆盖**
 
-### 3. 表达式静态性分类（P11 核心）
+### 3. 表达式静态性分类（P11 核心）✅ M2
 
-**当前**：做不到——只有字符串。
-
-**AST 增强**：递归分类每个赋值的 RHS：
+**已实现** (`e7398eb`): `ExprClassify.fs` 提供 `classifyExpr` 递归分类：
 
 | 分类 | AST 模式 | 示例 |
 |------|----------|------|
-| **Constant** | Int/Double/String/BooleanNode | `field = 42` |
+| **Constant** | Int/Double/String/BooleanNode/Macro/Enum | `field = 42` |
 | **Asset** | AssetReferenceNode | `field = spr_hero` |
 | **ConstExpr** | 纯常量 + 运算 | `field = 2 + 2` |
 | **DsLookup** | FunctionCallNode(ds_map_find_value, ...) | `field = ds_map_find_value(data, "key")` |
-| **RegistryCall** | FunctionCallNode(scr_item_get*, ...) | `field = scr_item_get_asset(...)` |
+| **RegistryCall** | FunctionCallNode(scr_*, ...) | `field = scr_item_get_asset(...)` |
 | **Computed** | 包含 VariableNode 的表达式 | `field = other.hp * 0.5` |
-| **SideEffect** | 包含 instance_create 等 | `field = instance_create_depth(...)` |
+| **SideEffect** | instance_create/ds_*_create/NewObjectNode 等 | `field = instance_create_depth(...)` |
 
-这对 hybrid-verify 至关重要：Constant/Asset/ConstExpr 的字段是安全可复制的，Computed/SideEffect 需要人工审查。
+分类使用 merge 策略（最差的子表达式类别上升），尚未集成到 hybrid-verify 输出中（M4 可选）。
 
-### 4. Noop Shadow 检测增强
+### 4. Noop Shadow 检测增强 ✅ M2
 
-**当前问题**：diff-objects 的 noop 检测用 `sanitizeStr parent = sanitizeStr child` 判断两个对象写同一字段的表达式是否相同。
+**已解决** (`e7398eb`): `ShadowedWriteEntry` 新增 `ParentAst`/`ChildAst` 字段，
+`isNoop` 优先使用 `AstCompare.astEqual` 进行 AST 结构比较。
 
-失败场景：
-- `"false"` vs `"0"` → 语义等价但字符串不等
-- `"spr_hero"` vs `"Sprite[42]"` → 同一资产但名称解析不一致
-- 多行表达式被 sanitizeStr 截断
-
-**AST 增强**：AST 同构比较，加上语义等价规则：
-- `BooleanNode(false)` ≡ `Int32Node(0)` → 等价
-- `AssetReferenceNode(Sprite, 42)` ≡ `AssetReferenceNode(Sprite, 42)` → 不依赖名称
+- `BooleanNode(false)` ≡ `Int32Node(0)` → 正确检测为 noop ✅
+- `AssetReferenceNode(Sprite, 42)` 按 ID 比较，不受名称解析影响 ✅
+- AST 不可用时回退到 `sanitizeStr` 字符串比较
 
 ### 5. With-Block 解析：可追踪更多间接目标
 
@@ -156,16 +138,16 @@ WrittenExpr = "scr_item_get_asset(\"sword\", 3)"
 > 指针 8 字节，节点已在 AstCache 中，不增加实际内存。
 > ExprClassify 和 AST 比较都变成对 `WrittenAst` 的直接操作，无需反向查找。
 
-| # | 增强 | 影响范围 | 难度 | 依赖 |
+| # | 增强 | 影响范围 | 难度 | 状态 |
 |---|------|----------|------|------|
-| 1 | 表达式静态性分类 | P11 核心 | 中 | Phase 2 |
-| 2 | WriteFidelity AST 比较 | hybrid-verify 准确率 60%→95% | 中 | Phase 2 |
-| 3 | Provenance 自动推断 | 消除 registry hints 维护负担 | 高 | Phase 2 |
-| 4 | Noop shadow 增强 | diff-objects 准确率 | 低 | Phase 2 |
-| 5 | With-block 间接解析 | 降低 factoryHints 依赖 | 中 | Phase 1 |
-| 6 | Condition 结构化 | 条件互斥分析 | 高 | Phase 2 |
-| 7 | Return 值集分析 | 函数签名推断 | 中 | Phase 2 |
-| 8 | FieldDecl 类型比较 | diff 准确率 | 低 | Phase 2 |
+| 1 | 表达式静态性分类 | P11 核心 | 中 | ✅ M2 `e7398eb` |
+| 2 | WriteFidelity AST 比较 | hybrid-verify 准确率 60%→95% | 中 | ✅ M2 `e7398eb` |
+| 3 | Provenance 自动推断 | 消除 registry hints 维护负担 | 高 | 🔲 M4 |
+| 4 | Noop shadow 增强 | diff-objects 准确率 | 低 | ✅ M2 `e7398eb` |
+| 5 | With-block 间接解析 | 降低 factoryHints 依赖 | 中 | 🔲 M4 |
+| 6 | Condition 结构化 | 条件互斥分析 | 高 | 🔲 M4 |
+| 7 | Return 值集分析 | 函数签名推断 | 中 | 🔲 M4 |
+| 8 | FieldDecl 类型比较 | diff 准确率 | 低 | 🔲 M4 |
 
 
 ## 四、利用活数据替代自建结构
@@ -273,7 +255,9 @@ Server 模式下 `printExpr` 可直接删除（~100 行），按需调用 `ASTPr
 | **M0** | `6cebc4a` | Server 骨架 + AST 缓存，`server data.win` 启动 |
 | **M1** | `2e03c27` | Full walkAST in serverInit，14 命令 output parity |
 | **M3** | `bd07122` | 删 batch CLI + slim types (-1160 行)，server-only 入口 |
-| **M1.5a** | | 消除双遍反编译 + CodeIR 删除，单次并行遍历 |
+| **M1.5a** | `202dcef` | 消除双遍反编译 + CodeIR 删除，单次并行遍历 |
+| **M1.5b** | `b05bff6` | WrittenAst/ReadAst/ConditionAst + resolveVarAccess |
+| **M2** | `e7398eb` | AstCompare + ExprClassify，AST 级 fidelity & noop |
 
 ### M1.5a: 机械重构 (✅ 已完成)
 
@@ -303,26 +287,33 @@ Server 模式下 `printExpr` 可直接删除（~100 行），按需调用 `ASTPr
   - 推迟原因：需先排查 data.win 版本变更引起的 baseline 差异
   - 基础设施已就绪 (resolveVarAccess + public printExpr + Resolver in ServerData)
 
-### M2: AST 级分析增强 (第三节 + docs/HYBRID_ANALYSIS_REVIEW G13)
+### M2: AST 级分析增强 (✅ 已完成)
 
 > **前提**: M1.5b 完成，VarAccess 已持有 `WrittenAst`。
 > **约束**: 不创建 AstQuery.fs 反向查找，不重新引入 printExpr 全量预计算。
 
-- [ ] `ExprClassify.fs`: 表达式静态性分类 (Constant/Asset/ConstExpr/DsLookup/RegistryCall/Computed/SideEffect)
-- [ ] `AstCompare.fs`: AST 结构等价比较 (不含常量折叠/代数化简，留 M4)
+- [x] `ExprClassify.fs`: 表达式静态性分类 (Constant/Asset/ConstExpr/DsLookup/RegistryCall/Computed/SideEffect)
+- [x] `AstCompare.fs`: AST 结构等价比较 (不含常量折叠/代数化简，留 M4)
   - `BooleanNode(false)` ≡ `Int32Node(0)`
-  - `AssetReferenceNode` 按 (AssetType, Index) 比较
-- [ ] WriteFidelity: classifyFidelity 改用 AST 比较 (§三 #1, 准确率 60%→95%)
-- [ ] Noop shadow: diff-objects 改用 AST 比较 (§三 #4)
-- [ ] With-block: instance_create 参数自动解析 (§三 #5)
-- [ ] 验证：hybrid-verify Match 率提升
+  - `AssetReferenceNode` 按 (AssetType, AssetId) 比较
+  - 支持全部常见节点类型：Binary/Unary/Conditional/ShortCircuit/Array 等
+- [x] WriteFidelity: classifyFidelity 改用 AST 比较 (§三 #1)
+  - WriteDetail 新增 `WrittenAst` 字段，collectObjectWriteDetails 传递 VarAccess.WrittenAst
+  - AST 比较优先，string fallback 保留
+- [x] Noop shadow: diff-objects 改用 AST 比较 (§三 #4)
+  - ShadowedWriteEntry 新增 `ParentAst`/`ChildAst` 字段
+  - isNoop 使用 astEqual，string fallback 保留
+- [ ] With-block: instance_create 参数自动解析 (§三 #5) → 推迟到 M4
+- [x] 验证：golden test 12/12 通过
 
 ### M4: 高级增强 (可选，按需)
+- [ ] With-block: instance_create 参数自动解析（§三 #5，从 M2 推迟）
 - [ ] Provenance 自动推断（消除 registry hints）(§三 #2)
 - [ ] Condition 结构化（条件链 + 互斥检测）(§三 #7)
 - [ ] Return 值集分析（函数签名推断）(§三 #6)
 - [ ] FieldDecl AST 比较（语义等价默认值）(§三 #8)
 - [ ] AstCompare 语义等价（常量折叠、代数化简）
+- [ ] ExprClassify 集成到 hybrid-verify 输出（展示每个字段的分类标签）
 
 ---
 
@@ -330,12 +321,14 @@ Server 模式下 `printExpr` 可直接删除（~100 行），按需调用 `ASTPr
 
 ### 当前状态
 
-- ✅ 常驻进程 + AST 缓存 → M2 的必要前提已就绪
+- ✅ 常驻进程 + AST 缓存 → M2 已完成
 - ✅ M1.5a 完成：CodeIR 删除，dual decompilation 消除
 - ✅ M1.5b 完成：VarAccess 持有 WrittenAst/ReadAst/ConditionAst
+- ✅ M2 完成：AstCompare + ExprClassify，classifyFidelity/isNoop 使用 AST
 - ✅ AssetResolver / printExpr 已 public，Resolver 存入 ServerData
-- ✅ Analysis.resolveVarAccess 供 M2 按需解析使用
+- ✅ Analysis.resolveVarAccess 可用
 - ⚠️ serverInit 仍在 walkAST 中计算 string (printExpr on-demand 推迟)
+- ⚠️ ExprClassify 尚未集成到 hybrid-verify 输出（分类信息未展示）
 - ❌ ServerData.AstCache / GlobalCtx / CodeByName / DecompSettings **未被任何查询使用**
 
 ### M1.5 拆分理由
@@ -358,7 +351,18 @@ type VarAccess = {
 ```
 
 AstQuery 反向查找是反模式（把信息丢掉再找回来），直接持有引用更简单。
-当前同时保留 string 和 AST 字段（双写），M2 可直接使用 AST 进行分类/比较。
+当前同时保留 string 和 AST 字段（双写），M2 已直接使用 AST 进行分类/比较。
+
+### M2 实际交付 (e7398eb, +275 行)
+
+新增模块：
+- `AstCompare.fs` (114 行): 递归 AST 结构等价比较，含 `BooleanNode(false)` ≡ `Int32Node(0)` 等语义规则
+- `ExprClassify.fs` (119 行): 表达式静态性七级分类 (Constant→SideEffect)
+
+修改模块：
+- `QueryHybrid.fs`: `WriteDetail` 新增 `WrittenAst`，`classifyFidelity` AST 优先 + string 降级
+- `QueryDiff.fs`: `ShadowedWriteEntry` 新增 `ParentAst`/`ChildAst`，`isNoop` AST 优先
+- `gml_analyzer.fsproj`: 编译顺序 `Analysis → AstCompare → ExprClassify → Fmt`
 
 ### 验证策略
 
