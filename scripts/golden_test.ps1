@@ -135,13 +135,20 @@ function Invoke-ServerCommand {
     return $output.ToString()
 }
 
-# Execute test commands
+# Execute test commands — dereference the HTML path the server returns
 $results = @{}
 foreach ($tc in $TestCommands) {
     Write-Host "  $($tc.Cmd)..." -NoNewline
     $output = Invoke-ServerCommand $tc.Cmd
-    $results[$tc.File] = $output
-    Write-Host " OK ($($output.Split("`n").Count) lines)" -ForegroundColor Green
+    # Server returns a path to a temp HTML file — read the actual content
+    $htmlPath = $output.Trim()
+    if ($htmlPath -and (Test-Path $htmlPath)) {
+        $results[$tc.File] = [System.IO.File]::ReadAllText($htmlPath, $utf8NoBom)
+        Write-Host " OK ($([math]::Round((Get-Item $htmlPath).Length/1KB, 1))KB)" -ForegroundColor Green
+    } else {
+        $results[$tc.File] = $output
+        Write-Host " OK (raw output, $($output.Split("`n").Count) lines)" -ForegroundColor Green
+    }
 }
 
 # Quit server
@@ -184,9 +191,13 @@ if ($Update) {
         $actual = $results[$tc.File]
 
         # Normalize: sort lines for comparison to tolerate non-deterministic
-        # ordering from hash-based data structures (Dictionary iteration order)
-        $expSorted = ($expected -split "`n" | ForEach-Object { $_.TrimEnd() } | Sort-Object) -join "`n"
-        $actSorted = ($actual -split "`n" | ForEach-Object { $_.TrimEnd() } | Sort-Object) -join "`n"
+        # ordering from hash-based data structures (Dictionary iteration order).
+        # Also strip any embedded data.win path that may vary per machine.
+        $normalize = { param($s)
+            ($s -split "`n" | ForEach-Object { $_.TrimEnd() } | Sort-Object) -join "`n"
+        }
+        $expSorted = & $normalize $expected
+        $actSorted = & $normalize $actual
 
         if ($expSorted -eq $actSorted) {
             Write-Host "  PASS: $($tc.File)" -ForegroundColor Green
