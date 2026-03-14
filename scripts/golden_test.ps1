@@ -38,6 +38,15 @@ $TestCommands = @(
     @{ File = "o_inv_consum_protocols";         Cmd = "protocols o_inv_consum" }
     @{ File = "diff_slot_consum";               Cmd = "diff-objects o_inv_slot o_inv_consum" }
     @{ File = "hybrid_verify_consum_slot";      Cmd = "hybrid-verify o_inv_consum o_inv_slot" }
+    # E1/E5: identity dispatch + trigger chains are part of diff-objects and effective-events above
+    # E2: field conflicts
+    @{ File = "o_inv_consum_field_conflicts";   Cmd = "field-conflicts o_inv_consum" }
+    # E3: reachable files
+    @{ File = "reachable_slot_consum";          Cmd = "reachable-files o_inv_slot o_inv_consum" }
+    # E4: simulate inherit
+    @{ File = "simulate_inherit_consum";        Cmd = "simulate-inherit o_inv_consum" }
+    # E6: data sources
+    @{ File = "data_sources_scr_consum_atr";    Cmd = "data-sources scr_consum_atr" }
 )
 
 if (-not (Test-Path $DataWin)) {

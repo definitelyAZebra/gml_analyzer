@@ -8,6 +8,7 @@
 
   <ItemGroup>
     <PackageReference Include="FSharp.SystemTextJson" Version="1.*" />
+    <PackageReference Include="Giraffe.ViewEngine" Version="1.*" />
   </ItemGroup>
 
   <ItemGroup>
@@ -21,7 +22,9 @@
     <Compile Include="Types.fs" />
     <Compile Include="EventAlgebra.fs" />
     <Compile Include="Extract.fs" />
-    <Compile Include="Analysis.fs" />
+    <Compile Include="Graph.fs" />
+    <Compile Include="Select.fs" />
+    <Compile Include="Compute.fs" />
     <Compile Include="AstCompare.fs" />
     <Compile Include="ExprClassify.fs" />
     <Compile Include="Fmt.fs" />
@@ -32,7 +35,7 @@
     <Compile Include="QueryProtocol.fs" />
     <Compile Include="QueryDiff.fs" />
     <Compile Include="QueryHybrid.fs" />
-    <Compile Include="Report.fs" />
+    <Compile Include="HtmlView.fs" />
     <Compile Include="Server.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>

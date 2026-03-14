@@ -10,6 +10,9 @@ obj/
 # Analyzer outputs (large / generated)
 output/
 
+# Temp files
+*.tmp
+
 # OS
 Thumbs.db
 .DS_Store

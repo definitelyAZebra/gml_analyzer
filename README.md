@@ -2,6 +2,8 @@
 
 F# 静态分析工具，对 Stoneshard `data.win` 进行反编译和代码智能分析，产出字段 schema、读写引用索引、调用图、可达性分析、协议提取和对象差异比较。
 
+> 7,783 行 / 19 个 F# 文件。全部输出 HTML 直出 (Giraffe.ViewEngine)。
+
 ## 架构
 
 ```
@@ -9,21 +11,25 @@ F# 静态分析工具，对 Stoneshard `data.win` 进行反编译和代码智能
 │                     Program.fs (server 入口)                     │
 ├─────────────────────────────────────────────────────────────────┤
 │                  Server.fs (REPL + 命令路由)                     │
+├─────────────────────────────────────────────────────────────────┤
+│               HtmlView.fs (HTML 渲染, Giraffe)                  │
+│                     Fmt.fs (shared formatting)                  │
 ├───────────────────────────┬─────────────────────────────────────┤
-│   Report.fs (HTML/Text)   │   Fmt.fs (shared formatting)       │
-├───────────────────────────┼─────────────────────────────────────┤
-│       Query.fs            │ QueryEvents.fs │ QueryDiff.fs       │
-│ (fields/callers/writes/   │ (effective-    │ (diff-objects)      │
-│  access-view/globals)     │  events + EU)  │                    │
-├───────────────────────────┼────────────────┤                    │
+│  Query.fs                 │ QueryEvents.fs │ QueryDiff.fs       │
+│  (fields/callers/writes/  │ (effective-    │ (diff-objects)      │
+│   access-view/globals)    │  events + EU)  │                    │
+├───────────────────────────┼────────────────┼────────────────────┤
 │  AccessView.fs            │ QueryProtocol.fs│ QueryHybrid.fs    │
 │  (lineage ref view)       │ (protocols +   │ (hybrid-verify +   │
 │                           │  event-matrix) │  event-flow)       │
-├───────────────────────────┼─────────────────────────────────────┤
-│  Primitives.fs            │   Analysis.fs                       │
-│  (protocol extraction     │   (AnalysisContext indexes,         │
-│   primitives)             │    hierarchy, reachability,         │
-│                           │    TargetScope, resolveEntryInfo)   │
+├───────────────────────────┴────────────────┴────────────────────┤
+│  Compute.fs (domain functions)  │  Primitives.fs (protocol)     │
+│  EventAlgebra.fs (EU dispatch)  │  ExprClassify.fs (exprs)      │
+│                                 │  AstCompare.fs (AST diff)     │
+├───────────────────────────┬─────────────────────────────────────┤
+│  Select.fs                │  Graph.fs                           │
+│  (declarative node        │  (labeled property graph,           │
+│   selection algebra)      │   indexes, BFS, neighbors)          │
 ├───────────────────────────┴─────────────────────────────────────┤
 │                  Extract.fs (data.win → CodeIR)                 │
 │           serverInit: 反编译 + AST 缓存 + walkAST               │
@@ -32,13 +38,12 @@ F# 静态分析工具，对 Stoneshard `data.win` 进行反编译和代码智能
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-Server 模式常驻进程：启动时一次性反编译 + 构建索引 (~8s)，之后每次查询毫秒级响应。
+核心范式: **Query = Select × Compute**
+- **Select** (闭集代数): From | Neighbors | Closure | Meet | Join | Diff | Filter → `Set<string>`
+- **Compute** (开放函数): F# 函数处理 Graph 上的 facts
+- **Graph**: 带标签属性图, 统一索引 (Owner/Call/With/EPO/DotAccess/Ancestor/...)
 
-| 层 | 职责 | 耗时特征 |
-|----|------|---------|
-| **Extract** | 从 data.win 反编译全部 AST，缓存 + walkAST → CodeIR | ~8s，启动时一次性 |
-| **Analysis** | 构建 16+ 索引，可达性 BFS，TargetScope 缓存 | ~100ms |
-| **Query** | 执行分析查询，生成文本输出 | 毫秒级 |
+Server 模式常驻进程：启动时一次性反编译 + 构建图 (~8s)，之后每次查询毫秒级响应。
 
 ---
 
@@ -119,7 +124,9 @@ dotnet build
 
 | 文档 | 用途 |
 |------|------|
-| [SERVER_MODE_PLAN.md](SERVER_MODE_PLAN.md) | 技术方案 + Roadmap + 增强方向 |
+| [SLIMMING_ROADMAP.md](SLIMMING_ROADMAP.md) | 代码瘦身路线图 (活跃) |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | V3 Select×Compute 架构设计 |
+| [docs/SERVER_MODE_PLAN.md](docs/SERVER_MODE_PLAN.md) | Server 模式技术方案 |
+| [docs/STATIC_ANALYSIS_REVIEW.md](docs/STATIC_ANALYSIS_REVIEW.md) | 理论基础 + 精度极限 (参考) |
 | [docs/REVIEW.md](docs/REVIEW.md) | 代码质量优化记录 (已完结) |
 | [docs/HYBRID_ANALYSIS_REVIEW.md](docs/HYBRID_ANALYSIS_REVIEW.md) | HybridEmit 可行性分析 (已完结) |
-| [docs/STATIC_ANALYSIS_REVIEW.md](docs/STATIC_ANALYSIS_REVIEW.md) | 理论基础 + 精度极限 (参考) |

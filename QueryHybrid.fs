@@ -10,11 +10,21 @@ module GmlAnalyzer.QueryHybrid
 open System.Collections.Generic
 open Underanalyzer.Decompiler.AST
 open GmlAnalyzer.Types
-open GmlAnalyzer.Analysis
 open GmlAnalyzer.AstCompare
 open GmlAnalyzer.Fmt
+open GmlAnalyzer.Graph
+
+let private qualifyField field dsMapKey = QualifiedField.fmt (QualifiedField.ofAccess field dsMapKey)
+
+/// Extract specific keys (not wildcard) for a handle field from a collection of qualified field strings.
+let private extractKeysFor (handleField: string) (qfs: string seq) =
+    qfs |> Seq.choose (fun s ->
+        match QualifiedField.parse s with
+        | Keyed(f, k) when f = handleField -> Some k
+        | _ -> None)
 open GmlAnalyzer.Query
 open GmlAnalyzer.QueryEvents
+open GmlAnalyzer.Select
 
 
 // ═══════════════════════════════════════════════════════════════════
@@ -113,212 +123,9 @@ type EpoPrerequisite = {
     MissingFields: string list
 }
 
-type HybridVerifyResult = {
-    ChildObject: string
-    ParentObject: string
-    ChildAncestorChain: string list
-    ParentAncestorChain: string list
-    /// Parent fields that external code reads but child never writes.
-    MissingFields: MissingField list
-    /// Child fields that no external code reads from the parent.
-    ExtraFields: ExtraField list
-    /// EPO prerequisite analysis.
-    EpoPrerequisites: EpoPrerequisite list
-    /// Write-fidelity: side-by-side expression comparison for overlapping fields.
-    WriteFidelity: WriteFidelityEntry list
-    /// ds_map traversal: fields where external code iterates all keys.
-    DsMapTraversals: DsMapTraversal list
-    /// Total external read-fields on parent.
-    ParentExternalReadCount: int
-    /// Total child write-fields.
-    ChildWriteCount: int
-    /// Coverage ratio: child writes ∩ parent external reads / parent external reads.
-    CoverageRatio: float
-}
-
-// ── event-flow ───────────────────────────────────────────────────
-
-/// A field defined (written) in an event.
-type EventFieldDef = {
-    FieldName: string
-    DsMapKey: string option
-    WrittenExpr: string option
-    /// 1-based line number in the decompiled GML source. 0 if unknown.
-    SourceLine: int
-    /// Code entry where the write occurs (may be a called script).
-    CodeEntryName: string
-}
-
-/// A field used (read) in an event.
-type EventFieldUse = {
-    FieldName: string
-    DsMapKey: string option
-    ReadContext: string option
-    /// 1-based line number in the decompiled GML source. 0 if unknown.
-    SourceLine: int
-    /// Code entry where the read occurs (may be a called script).
-    CodeEntryName: string
-}
-
-/// Cross-event dependency: an event reads a field that should have been
-/// defined by a prior event.
-type CrossEventDep = {
-    /// Event that reads the field.
-    ConsumerEvent: string
-    /// Event that should define the field (or "(none)" if unresolved).
-    ProducerEvent: string
-    QualifiedField: string
-}
-
-/// One event's define/use summary.
-type EventFlowEntry = {
-    EventName: string
-    CodeEntryName: string
-    /// Fields written by this event.
-    Defines: EventFieldDef list
-    /// Fields read by this event.
-    Uses: EventFieldUse list
-}
-
-type EventFlowResult = {
-    TargetObject: string
-    AncestorChain: string list
-    Events: EventFlowEntry list
-    /// Cross-event dependencies (reads that depend on prior writes).
-    Dependencies: CrossEventDep list
-    /// Fields read in some event but never written by any event of this object.
-    Unresolved: string list
-}
-
-
 // ═══════════════════════════════════════════════════════════════════
 // 2. HELPERS
 // ═══════════════════════════════════════════════════════════════════
-
-/// Qualify a field + optional ds_map key into display string.
-let private qualifyField (field: string) (dsMapKey: string option) =
-    match dsMapKey with
-    | Some key -> field + "[\"" + key + "\"]"
-    | None -> field
-
-/// Get all Self writes from an object's events (field + dsMapKey → event names).
-/// Follows script call chains from ALL events (not just Create) to capture
-/// writes made through scripts like scr_weapon_generation → scr_inventory_weapon_get_params.
-let private collectObjectWrites (ctx: AnalysisContext) (objName: string) =
-    let writes = Dictionary<string, ResizeArray<string>>()
-    let addWrite (qf: string) (evName: string) =
-        match writes.TryGetValue qf with
-        | true, lst ->
-            if not (lst.Contains evName) then lst.Add(evName)
-        | _ ->
-            writes.[qf] <- ResizeArray<string>([evName])
-    match ctx.ObjectCodeMapIndex.TryFind objName with
-    | None -> writes
-    | Some cm ->
-        for ev in cm.Events do
-            // Direct writes in the event code entry
-            match ctx.EntryIndex.TryFind ev.CodeEntryName with
-            | None -> ()
-            | Some ce ->
-                for va in ce.VarAccesses do
-                    if va.IsWrite && va.Kind = Self then
-                        addWrite (qualifyField va.Field va.DsMapKey) ev.EventName
-            // BFS into transitively called scripts from this event
-            let visited = HashSet<string>()
-            visited.Add(ev.CodeEntryName) |> ignore
-            let q = Queue<string>()
-            match ctx.CallGraph.TryFind ev.CodeEntryName with
-            | Some callees ->
-                for callee in callees do
-                    if visited.Add(callee) then q.Enqueue(callee)
-            | None -> ()
-            while q.Count > 0 do
-                let cur = q.Dequeue()
-                match ctx.EntryIndex.TryFind cur with
-                | None -> ()
-                | Some sce ->
-                    for va in sce.VarAccesses do
-                        if va.IsWrite && va.Kind = Self && va.TargetObj.IsNone then
-                            addWrite (qualifyField va.Field va.DsMapKey) ev.EventName
-                match ctx.CallGraph.TryFind cur with
-                | Some callees ->
-                    for callee in callees do
-                        if visited.Add(callee) then q.Enqueue(callee)
-                | None -> ()
-        writes
-
-/// Collect external reads on a target object (qualified field → consumer entries).
-let private collectExternalReads (ctx: AnalysisContext) (targetObj: string) =
-    let fa = analyzeFields ctx targetObj System.Int32.MaxValue
-    let reads = Dictionary<string, ResizeArray<string>>()
-    for ref_ in fa.ExternalRefs do
-        if not ref_.IsWrite then
-            let qf = qualifyField ref_.Field ref_.DsMapKey
-            match reads.TryGetValue qf with
-            | true, lst ->
-                if not (lst.Contains ref_.CodeEntry) then
-                    lst.Add(ref_.CodeEntry)
-            | _ ->
-                let lst = ResizeArray<string>()
-                lst.Add(ref_.CodeEntry)
-                reads.[qf] <- lst
-    reads
-
-/// Collect detailed write records (field + event + expression) from an object,
-/// traversing all events and their transitively-called scripts.
-let private collectObjectWriteDetails (ctx: AnalysisContext) (objName: string) =
-    let details = ResizeArray<WriteDetail>()
-    match ctx.ObjectCodeMapIndex.TryFind objName with
-    | None -> ()
-    | Some cm ->
-        for ev in cm.Events do
-            match ctx.EntryIndex.TryFind ev.CodeEntryName with
-            | None -> ()
-            | Some ce ->
-                for va in ce.VarAccesses do
-                    if va.IsWrite && va.Kind = Self then
-                        details.Add({
-                            QualifiedField = qualifyField va.Field va.DsMapKey
-                            EventName = ev.EventName
-                            WrittenExpr = va.WrittenExpr
-                            WrittenAst = va.WrittenAst
-                            CodeEntryName = ev.CodeEntryName
-                            ViaScript = false
-                            ConditionContext = va.ConditionContext
-                            SourceLine = va.SourceLine
-                        })
-            // BFS into transitively called scripts
-            let visited = HashSet<string>()
-            visited.Add(ev.CodeEntryName) |> ignore
-            let q = Queue<string>()
-            match ctx.CallGraph.TryFind ev.CodeEntryName with
-            | Some callees ->
-                for callee in callees do
-                    if visited.Add(callee) then q.Enqueue(callee)
-            | None -> ()
-            while q.Count > 0 do
-                let cur = q.Dequeue()
-                match ctx.EntryIndex.TryFind cur with
-                | None -> ()
-                | Some sce ->
-                    for va in sce.VarAccesses do
-                        if va.IsWrite && va.Kind = Self && va.TargetObj.IsNone then
-                            details.Add({
-                                QualifiedField = qualifyField va.Field va.DsMapKey
-                                EventName = ev.EventName
-                                WrittenExpr = va.WrittenExpr
-                                WrittenAst = va.WrittenAst
-                                CodeEntryName = cur
-                                ViaScript = true
-                                ConditionContext = va.ConditionContext
-                                SourceLine = va.SourceLine
-                            })
-                match ctx.CallGraph.TryFind cur with
-                | Some callees ->
-                    for callee in callees do
-                        if visited.Add(callee) then q.Enqueue(callee)
-                | None -> ()
-    details
 
 /// Classify how closely a child's writes match the parent's for the same field.
 /// Prefers AST structural comparison (via AstCompare); falls back to string
@@ -360,463 +167,6 @@ let private classifyFidelity
         | false, true  -> EventDiffers
         | _            -> FullDiverge
 
-/// Resolve Self reads from a code entry denoted by an EPO target.
-let private getEpoEventSelfReads
-    (ctx: AnalysisContext)
-    (targetObj: string)
-    (eventType: string)
-    (eventSubtype: string)
-    : string list =
-    // Find the code entry for targetObj's matching event
-    let candidates = EventAlgebra.matchCandidates $"Other_{eventSubtype}"
-    // Also try direct numeric matching
-    let allCandidates =
-        candidates @
-        (match ctx.ObjectCodeMapIndex.TryFind targetObj with
-         | Some cm ->
-            cm.Events
-            |> List.filter (fun ev ->
-                let parts = ev.EventName.Split('_')
-                if parts.Length >= 2 then
-                    // Match eventType+subtype literally
-                    let evTypeName = parts.[0]
-                    let evSub = parts.[parts.Length - 1]
-                    (evSub = eventSubtype) &&
-                    (EventAlgebra.eventTypeNames
-                     |> Array.tryFindIndex (fun n -> n = evTypeName)
-                     |> Option.map string
-                     |> Option.defaultValue "" = eventType
-                     || evTypeName.ToLowerInvariant() = eventType.Replace("ev_", ""))
-                else false)
-            |> List.map (fun ev -> ev.EventName, "")  // dummy pair
-         | None -> [])
-        |> List.map fst
-        |> List.distinct
-
-    // Simpler approach: scan the object's events for matching type/subtype
-    match ctx.ObjectCodeMapIndex.TryFind targetObj with
-    | None -> []
-    | Some cm ->
-        let matchingEntries =
-            cm.Events
-            |> List.filter (fun ev ->
-                let evCandidates = EventAlgebra.matchCandidates ev.EventName
-                // Check if any candidate pair matches the EPO's type+subtype
-                evCandidates |> List.exists (fun (t, s) ->
-                    (t = eventType || "ev_" + t = eventType) &&
-                    (s = eventSubtype || "ev_user" + s = eventSubtype))
-                ||
-                // Direct name match for common patterns
-                (let parts = ev.EventName.Split('_')
-                 parts.Length >= 2 &&
-                 parts.[parts.Length - 1] = eventSubtype &&
-                 (EventAlgebra.eventTypeNames
-                  |> Array.tryFindIndex (fun n -> n = parts.[0])
-                  |> Option.map string
-                  |> Option.defaultValue "" = eventType)))
-        matchingEntries
-        |> List.collect (fun ev ->
-            match ctx.EntryIndex.TryFind ev.CodeEntryName with
-            | None -> []
-            | Some ce ->
-                // Also BFS into called scripts for Self reads
-                let allEntries = HashSet<string>()
-                let q = Queue<string>()
-                allEntries.Add(ce.Name) |> ignore
-                q.Enqueue(ce.Name)
-                while q.Count > 0 do
-                    let cur = q.Dequeue()
-                    match ctx.CallGraph.TryFind cur with
-                    | Some callees ->
-                        for callee in callees do
-                            if allEntries.Add(callee) then q.Enqueue(callee)
-                    | None -> ()
-                allEntries
-                |> Seq.collect (fun entryName ->
-                    match ctx.EntryIndex.TryFind entryName with
-                    | None -> []
-                    | Some entry ->
-                        entry.VarAccesses
-                        |> List.filter (fun va ->
-                            not va.IsWrite && va.Kind = Self && va.TargetObj.IsNone
-                            && not (isBuiltinVar va.Field))
-                        |> List.map (fun va -> qualifyField va.Field va.DsMapKey))
-                |> Seq.toList)
-        |> List.distinct
-
-
-// ═══════════════════════════════════════════════════════════════════
-// 3. QUERY: hybrid-verify
-// ═══════════════════════════════════════════════════════════════════
-
-/// Verify that a child object's field writes satisfy the external read
-/// contracts of a parent object it partially reconstructs.
-let analyzeHybridVerify
-    (ctx: AnalysisContext)
-    (childObj: string)
-    (parentObj: string)
-    : HybridVerifyResult =
-
-    let childScope = buildTargetScope ctx childObj
-    let parentScope = buildTargetScope ctx parentObj
-
-    // 1. Collect child writes (all events)
-    let childWrites = collectObjectWrites ctx childObj
-    // Also include fields inherited via event_inherited from child's ancestors
-    for ancestor in childScope.AncestorChain do
-        if ancestor <> childObj then
-            let ancestorWrites = collectObjectWrites ctx ancestor
-            for kv in ancestorWrites do
-                if not (childWrites.ContainsKey kv.Key) then
-                    childWrites.[kv.Key] <- kv.Value
-
-    let childWriteSet = childWrites.Keys |> Set.ofSeq
-
-    // 2. Collect parent external reads
-    let parentReads = collectExternalReads ctx parentObj
-    let parentReadSet = parentReads.Keys |> Set.ofSeq
-
-    // 3. Collect parent writes (for provenance)
-    let parentWrites = collectObjectWrites ctx parentObj
-    for ancestor in parentScope.AncestorChain do
-        if ancestor <> parentObj then
-            let w = collectObjectWrites ctx ancestor
-            for kv in w do
-                if not (parentWrites.ContainsKey kv.Key) then
-                    parentWrites.[kv.Key] <- kv.Value
-
-    // 4. Missing fields: parent externally read, child not written
-    let missingFieldNames = Set.difference parentReadSet childWriteSet
-    let missingFields =
-        missingFieldNames
-        |> Set.toList
-        |> List.map (fun qf ->
-            let consumers =
-                match parentReads.TryGetValue qf with
-                | true, lst -> lst |> Seq.toList
-                | _ -> []
-            let parentEvents =
-                match parentWrites.TryGetValue qf with
-                | true, lst -> lst |> Seq.toList |> List.distinct
-                | _ -> []
-            { QualifiedField = qf
-              ConsumerCount = consumers.Length
-              SampleConsumers = consumers |> List.truncate 5 |> List.map fmtEntry
-              ParentWriteEvents = parentEvents
-              IsExternalOnly = parentEvents.IsEmpty })
-        |> List.sortBy (fun m -> m.IsExternalOnly, -m.ConsumerCount)
-
-    // 5. Extra fields: child writes, no parent external reader
-    let extraFieldNames = Set.difference childWriteSet parentReadSet
-    let extraFields =
-        extraFieldNames
-        |> Set.toList
-        |> List.map (fun qf ->
-            let events =
-                match childWrites.TryGetValue qf with
-                | true, lst -> lst |> Seq.toList |> List.distinct
-                | _ -> []
-            { QualifiedField = qf; ChildWriteEvents = events })
-        |> List.sortBy (fun e -> e.QualifiedField)
-
-    // 6. EPO prerequisite analysis
-    let epoPrereqs =
-        match ctx.ObjectCodeMapIndex.TryFind childObj with
-        | None -> []
-        | Some cm ->
-            cm.Events
-            |> List.collect (fun ev ->
-                match ctx.EntryIndex.TryFind ev.CodeEntryName with
-                | None -> []
-                | Some ce ->
-                    ce.EventPerformObjects
-                    |> List.map (fun epo ->
-                        let selfReads =
-                            getEpoEventSelfReads ctx epo.ObjectName epo.EventType epo.EventSubtype
-                        let missing =
-                            selfReads
-                            |> List.filter (fun f -> not (childWriteSet.Contains f))
-                        { EpoTarget = epo.ObjectName
-                          EpoEventType = epo.EventType
-                          EpoEventSubtype = epo.EventSubtype
-                          CallerEntry = ev.CodeEntryName
-                          RequiredFields = selfReads
-                          MissingFields = missing })
-                    |> List.filter (fun p -> not p.RequiredFields.IsEmpty))
-
-    // 7. Write-fidelity analysis: side-by-side comparison for overlapping fields
-    let overlappingFields = Set.intersect childWriteSet (parentWrites.Keys |> Set.ofSeq)
-    let parentWriteDetails = collectObjectWriteDetails ctx parentObj
-    // Include ancestor write details for parent
-    for ancestor in parentScope.AncestorChain do
-        if ancestor <> parentObj then
-            parentWriteDetails.AddRange(collectObjectWriteDetails ctx ancestor)
-    let childWriteDetails = collectObjectWriteDetails ctx childObj
-    for ancestor in childScope.AncestorChain do
-        if ancestor <> childObj then
-            childWriteDetails.AddRange(collectObjectWriteDetails ctx ancestor)
-    let writeFidelity =
-        overlappingFields
-        |> Set.toList
-        |> List.map (fun qf ->
-            let pWrites =
-                parentWriteDetails
-                |> Seq.filter (fun w -> w.QualifiedField = qf)
-                |> Seq.toList
-                |> List.distinctBy (fun w -> w.EventName, w.WrittenExpr)
-            let cWrites =
-                childWriteDetails
-                |> Seq.filter (fun w -> w.QualifiedField = qf)
-                |> Seq.toList
-                |> List.distinctBy (fun w -> w.EventName, w.WrittenExpr)
-            { QualifiedField = qf
-              ParentWrites = pWrites
-              ChildWrites = cWrites
-              Fidelity = classifyFidelity pWrites cWrites })
-        |> List.sortBy (fun e ->
-            // Sort: FullDiverge first, then ExprDiffers, then EventDiffers, then Match
-            match e.Fidelity with
-            | FullDiverge  -> 0
-            | ExprDiffers  -> 1
-            | EventDiffers -> 2
-            | Match        -> 3
-            , e.QualifiedField)
-
-    // 8. ds_map traversal analysis: find wildcard reads and check key coverage
-    let dsMapTraversals =
-        // Find external reads with DsMapKey = "*" (wildcard) on the parent
-        let wildcardReads = Dictionary<string, ResizeArray<string>>()
-        let fa = analyzeFields ctx parentObj System.Int32.MaxValue
-        for ref_ in fa.ExternalRefs do
-            if not ref_.IsWrite && ref_.DsMapKey = Some "*" then
-                match wildcardReads.TryGetValue ref_.Field with
-                | true, lst ->
-                    if not (lst.Contains ref_.CodeEntry) then lst.Add(ref_.CodeEntry)
-                | _ ->
-                    let lst = ResizeArray<string>()
-                    lst.Add(ref_.CodeEntry)
-                    wildcardReads.[ref_.Field] <- lst
-        // For each traversed map field, collect parent's specific keys and check child coverage
-        wildcardReads
-        |> Seq.toList
-        |> List.map (fun kv ->
-            let handleField = kv.Key
-            let consumers = kv.Value |> Seq.toList |> List.map fmtEntry
-            // Parent's specific keys for this handle
-            let parentKeys =
-                parentWrites.Keys
-                |> Seq.filter (fun qf ->
-                    qf.StartsWith(handleField + "[\"") && qf <> handleField + "[\"*\"]")
-                |> Seq.map (fun qf ->
-                    // Extract key from qualified field: data["key"] → key
-                    let start = handleField.Length + 2
-                    let endIdx = qf.Length - 2
-                    if endIdx > start then qf.[start..endIdx] else qf)
-                |> Seq.toList
-                |> List.distinct
-                |> List.sort
-            // Child's specific keys for this handle
-            let childKeys =
-                childWriteSet
-                |> Set.filter (fun qf ->
-                    qf.StartsWith(handleField + "[\"") && qf <> handleField + "[\"*\"]")
-                |> Set.map (fun qf ->
-                    let start = handleField.Length + 2
-                    let endIdx = qf.Length - 2
-                    if endIdx > start then qf.[start..endIdx] else qf)
-            let missingKeys =
-                parentKeys |> List.filter (fun k -> not (childKeys.Contains k))
-            { HandleField = handleField
-              TraversalConsumers = consumers
-              ParentKeys = parentKeys
-              MissingKeys = missingKeys })
-        |> List.sortByDescending (fun t -> t.MissingKeys.Length)
-
-    // 9. Coverage ratio
-    let covered = Set.intersect childWriteSet parentReadSet
-    let coverageRatio =
-        if parentReadSet.IsEmpty then 1.0
-        else float covered.Count / float parentReadSet.Count
-
-    { ChildObject = childObj
-      ParentObject = parentObj
-      ChildAncestorChain = childScope.AncestorChain
-      ParentAncestorChain = parentScope.AncestorChain
-      MissingFields = missingFields
-      ExtraFields = extraFields
-      EpoPrerequisites = epoPrereqs
-      WriteFidelity = writeFidelity
-      DsMapTraversals = dsMapTraversals
-      ParentExternalReadCount = parentReadSet.Count
-      ChildWriteCount = childWriteSet.Count
-      CoverageRatio = coverageRatio }
-
-
-// ═══════════════════════════════════════════════════════════════════
-// 3b. QUERY: plan-verify (virtual object simulation)
-// ═══════════════════════════════════════════════════════════════════
-
-/// Verify a planned (not-yet-generated) hybrid's field list against a
-/// parent object's external contracts — before any code is generated.
-///
-/// Input: a list of planned writes, each line is one of:
-///   - bare field:          "slot"
-///   - ds_map keyed field:  "data[\"MaxDuration\"]"
-///   - with event prefix:   "Create_0:slot"  /  "Alarm_0:data[\"Name\"]"
-///
-/// Lines starting with '#' are comments, blank lines are ignored.
-let analyzePlanVerify
-    (ctx: AnalysisContext)
-    (parentObj: string)
-    (plannedWriteLines: string list)
-    : HybridVerifyResult =
-
-    let parentScope = buildTargetScope ctx parentObj
-
-    // Parse planned writes
-    let parseLine (line: string) : (string option * string) option =
-        let trimmed = line.Trim()
-        if trimmed = "" || trimmed.StartsWith("#") then None
-        else
-            // "Event:field" or just "field"
-            let colonIdx = trimmed.IndexOf(':')
-            if colonIdx > 0 && not (trimmed.[colonIdx - 1] = '"') then
-                // Has event prefix — but only if colon is NOT inside a ds_map key like data["x"]
-                let beforeColon = trimmed.[..colonIdx - 1]
-                // Simple heuristic: event names start with uppercase (Create, Alarm, Step, Other, Draw)
-                if System.Char.IsUpper(beforeColon.[0]) then
-                    Some (Some beforeColon, trimmed.[colonIdx + 1..])
-                else
-                    Some (None, trimmed)
-            else
-                Some (None, trimmed)
-
-    let parsedWrites =
-        plannedWriteLines
-        |> List.choose parseLine
-
-    let plannedWriteSet =
-        parsedWrites |> List.map snd |> Set.ofList
-
-    let plannedWritesByField = Dictionary<string, ResizeArray<string>>()
-    for (evOpt, field) in parsedWrites do
-        let ev = evOpt |> Option.defaultValue "(unspecified)"
-        match plannedWritesByField.TryGetValue field with
-        | true, lst -> if not (lst.Contains ev) then lst.Add(ev)
-        | _ ->
-            let lst = ResizeArray<string>()
-            lst.Add(ev)
-            plannedWritesByField.[field] <- lst
-
-    // Parent external reads
-    let parentReads = collectExternalReads ctx parentObj
-    let parentReadSet = parentReads.Keys |> Set.ofSeq
-
-    // Parent writes (for provenance)
-    let parentWrites = collectObjectWrites ctx parentObj
-    for ancestor in parentScope.AncestorChain do
-        if ancestor <> parentObj then
-            let w = collectObjectWrites ctx ancestor
-            for kv in w do
-                if not (parentWrites.ContainsKey kv.Key) then
-                    parentWrites.[kv.Key] <- kv.Value
-
-    // Missing fields
-    let missingFieldNames = Set.difference parentReadSet plannedWriteSet
-    let missingFields =
-        missingFieldNames
-        |> Set.toList
-        |> List.map (fun qf ->
-            let consumers =
-                match parentReads.TryGetValue qf with
-                | true, lst -> lst |> Seq.toList
-                | _ -> []
-            let parentEvents =
-                match parentWrites.TryGetValue qf with
-                | true, lst -> lst |> Seq.toList |> List.distinct
-                | _ -> []
-            { QualifiedField = qf
-              ConsumerCount = consumers.Length
-              SampleConsumers = consumers |> List.truncate 5 |> List.map fmtEntry
-              ParentWriteEvents = parentEvents
-              IsExternalOnly = parentEvents.IsEmpty })
-        |> List.sortBy (fun m -> m.IsExternalOnly, -m.ConsumerCount)
-
-    // Extra fields
-    let extraFieldNames = Set.difference plannedWriteSet parentReadSet
-    let extraFields =
-        extraFieldNames
-        |> Set.toList
-        |> List.map (fun qf ->
-            let events =
-                match plannedWritesByField.TryGetValue qf with
-                | true, lst -> lst |> Seq.toList |> List.distinct
-                | _ -> []
-            { QualifiedField = qf; ChildWriteEvents = events })
-        |> List.sortBy (fun e -> e.QualifiedField)
-
-    // ds_map traversal analysis
-    let dsMapTraversals =
-        let wildcardReads = Dictionary<string, ResizeArray<string>>()
-        let fa = analyzeFields ctx parentObj System.Int32.MaxValue
-        for ref_ in fa.ExternalRefs do
-            if not ref_.IsWrite && ref_.DsMapKey = Some "*" then
-                match wildcardReads.TryGetValue ref_.Field with
-                | true, lst ->
-                    if not (lst.Contains ref_.CodeEntry) then lst.Add(ref_.CodeEntry)
-                | _ ->
-                    let lst = ResizeArray<string>()
-                    lst.Add(ref_.CodeEntry)
-                    wildcardReads.[ref_.Field] <- lst
-        wildcardReads
-        |> Seq.toList
-        |> List.map (fun kv ->
-            let handleField = kv.Key
-            let consumers = kv.Value |> Seq.toList |> List.map fmtEntry
-            let parentKeys =
-                parentWrites.Keys
-                |> Seq.filter (fun qf ->
-                    qf.StartsWith(handleField + "[\"") && qf <> handleField + "[\"*\"]")
-                |> Seq.map (fun qf ->
-                    let start = handleField.Length + 2
-                    let endIdx = qf.Length - 2
-                    if endIdx > start then qf.[start..endIdx] else qf)
-                |> Seq.toList |> List.distinct |> List.sort
-            let childKeys =
-                plannedWriteSet
-                |> Set.filter (fun qf ->
-                    qf.StartsWith(handleField + "[\"") && qf <> handleField + "[\"*\"]")
-                |> Set.map (fun qf ->
-                    let start = handleField.Length + 2
-                    let endIdx = qf.Length - 2
-                    if endIdx > start then qf.[start..endIdx] else qf)
-            let missingKeys =
-                parentKeys |> List.filter (fun k -> not (childKeys.Contains k))
-            { HandleField = handleField
-              TraversalConsumers = consumers
-              ParentKeys = parentKeys
-              MissingKeys = missingKeys })
-        |> List.sortByDescending (fun t -> t.MissingKeys.Length)
-
-    // Coverage
-    let covered = Set.intersect plannedWriteSet parentReadSet
-    let coverageRatio =
-        if parentReadSet.IsEmpty then 1.0
-        else float covered.Count / float parentReadSet.Count
-
-    { ChildObject = "(planned)"
-      ParentObject = parentObj
-      ChildAncestorChain = ["(planned)"]
-      ParentAncestorChain = parentScope.AncestorChain
-      MissingFields = missingFields
-      ExtraFields = extraFields
-      EpoPrerequisites = []    // No EPO analysis for virtual objects
-      WriteFidelity = []       // No expression comparison for virtual objects
-      DsMapTraversals = dsMapTraversals
-      ParentExternalReadCount = parentReadSet.Count
-      ChildWriteCount = plannedWriteSet.Count
-      CoverageRatio = coverageRatio }
-
 
 // ═══════════════════════════════════════════════════════════════════
 // 4. QUERY: event-flow
@@ -849,79 +199,272 @@ let private eventOrder (eventName: string) =
         else 0
     (typePriority, subPriority)
 
+
+// ═══════════════════════════════════════════════════════════════════
+// ═══════════════════════════════════════════════════════════════════
+// E4: simulate-inherit
+// ═══════════════════════════════════════════════════════════════════
+
+/// A single field that the child layer shadows (overwrites) from a parent layer.
+type ShadowedField = {
+    QualifiedField: string
+    ParentExpr: string option
+    ParentLine: int
+    ParentObj: string
+    ChildExpr: string option
+    ChildLine: int
+    ChildObj: string
+}
+
+/// A behavior (script call or event dispatch) lost by an OVR event.
+type LostBehavior = {
+    Description: string
+    Kind: string   // "script_call" | "event_dispatch"
+}
+
+/// A field that may need to be restored by a child of this object.
+type RestoreField = {
+    QualifiedField: string
+    Reason: string
+    SuggestedExpr: string option
+}
+
+/// One layer in the event_inherited chain simulation.
+type SimLayer = {
+    ObjectName: string
+    Kind: EventLayerKind
+    WriteCount: int
+    ShadowedFromPrior: ShadowedField list
+    NewFieldCount: int
+    ScriptCalls: string list
+    EventDispatches: string list
+}
+
+/// Simulation result for a single event across the ancestor chain.
+type InheritSimulation = {
+    EventName: string
+    Kind: EventLayerKind
+    Layers: SimLayer list
+    RestoreAdvice: RestoreField list
+    LostBehaviors: LostBehavior list
+}
+
+
+// ═══════════════════════════════════════════════════════════════════
+// IMPLEMENTATIONS — Graph + Select algebra
+// ═══════════════════════════════════════════════════════════════════
+
+// ── Helpers ───────────────────────────────────────────────────
+
+/// Get all Self writes from an object's events (field + dsMapKey → event names).
+/// Follows script call chains from ALL events via Call edges.
+let private collectObjectWrites (graph: Graph) (objName: string) =
+    let writes = Dictionary<string, ResizeArray<string>>()
+    let addWrite (qf: string) (evName: string) =
+        match writes.TryGetValue qf with
+        | true, lst ->
+            if not (lst.Contains evName) then lst.Add(evName)
+        | _ ->
+            writes.[qf] <- ResizeArray<string>([evName])
+    for ev in Graph.objectEvents graph objName do
+        // Direct writes in the event code entry
+        match graph.Entries.TryFind ev.CodeEntryName with
+        | None -> ()
+        | Some ce ->
+            for va in ce.VarAccesses do
+                if va.IsWrite && va.Kind = Self then
+                    addWrite (qualifyField va.Field va.DsMapKey) ev.EventName
+        // Transitively called scripts from this event
+        for cur in Graph.bfsReachable Call Fwd [ev.CodeEntryName] graph do
+            if cur <> ev.CodeEntryName then
+                match graph.Entries.TryFind cur with
+                | None -> ()
+                | Some sce ->
+                    for va in sce.VarAccesses do
+                        if va.IsWrite && va.Kind = Self && va.TargetObj.IsNone then
+                            addWrite (qualifyField va.Field va.DsMapKey) ev.EventName
+    writes
+
+/// Collect external reads on a target object (qualified field → consumer entries).
+let private collectExternalReads (graph: Graph) (targetObj: string) =
+    let chain = Graph.ancestorChain graph targetObj
+    let lineage = Select.eval graph (Select.lineage targetObj)
+    let _, _, extRefs = analyzeFields graph targetObj chain lineage System.Int32.MaxValue
+    let reads = Dictionary<string, ResizeArray<string>>()
+    for ref_ in extRefs do
+        if not ref_.Va.IsWrite then
+            let qf = qualifyField ref_.Va.Field ref_.Va.DsMapKey
+            match reads.TryGetValue qf with
+            | true, lst ->
+                if not (lst.Contains ref_.EntryName) then
+                    lst.Add(ref_.EntryName)
+            | _ ->
+                let lst = ResizeArray<string>()
+                lst.Add(ref_.EntryName)
+                reads.[qf] <- lst
+    reads
+
+/// Collect detailed write records from an object, traversing events
+/// and their transitively-called scripts via BareCall edges.
+/// Uses selfContextScope to bound BFS: only scripts whose self-context
+/// is the target object's lineage are included.
+let private collectObjectWriteDetails (graph: Graph) (objName: string) =
+    let selfContext = eval graph (selfContextScope objName)
+    let details = ResizeArray<WriteDetail>()
+    for ev in Graph.objectEvents graph objName do
+        match graph.Entries.TryFind ev.CodeEntryName with
+        | None -> ()
+        | Some ce ->
+            for va in ce.VarAccesses do
+                if va.IsWrite && va.Kind = Self then
+                    details.Add({
+                        QualifiedField = qualifyField va.Field va.DsMapKey
+                        EventName = ev.EventName
+                        WrittenExpr = va.WrittenExpr
+                        WrittenAst = va.WrittenAst
+                        CodeEntryName = ev.CodeEntryName
+                        ViaScript = false
+                        ConditionContext = va.ConditionContext
+                        SourceLine = va.SourceLine
+                    })
+        // Transitively called scripts, bounded by selfContext
+        for cur in Graph.bfsReachable BareCall Fwd [ev.CodeEntryName] graph do
+            if cur <> ev.CodeEntryName && selfContext.Contains cur then
+                match graph.Entries.TryFind cur with
+                | None -> ()
+                | Some sce ->
+                    for va in sce.VarAccesses do
+                        if va.IsWrite && va.Kind = Self && va.TargetObj.IsNone then
+                            details.Add({
+                                QualifiedField = qualifyField va.Field va.DsMapKey
+                                EventName = ev.EventName
+                                WrittenExpr = va.WrittenExpr
+                                WrittenAst = va.WrittenAst
+                                CodeEntryName = cur
+                                ViaScript = true
+                                ConditionContext = va.ConditionContext
+                                SourceLine = va.SourceLine
+                            })
+    details
+
+/// Resolve Self reads from a code entry denoted by an EPO target.
+let private getEpoEventSelfReads
+    (graph: Graph)
+    (targetObj: string)
+    (eventType: string)
+    (eventSubtype: string)
+    : string list =
+    let matchingEntries =
+        Graph.objectEvents graph targetObj
+        |> List.filter (fun ev ->
+            let evCandidates = EventAlgebra.matchCandidates ev.EventName
+            evCandidates |> List.exists (fun (t, s) ->
+                (t = eventType || "ev_" + t = eventType) &&
+                (s = eventSubtype || "ev_user" + s = eventSubtype))
+            ||
+            (let parts = ev.EventName.Split('_')
+             parts.Length >= 2 &&
+             parts.[parts.Length - 1] = eventSubtype &&
+             (EventAlgebra.eventTypeNames
+              |> Array.tryFindIndex (fun n -> n = parts.[0])
+              |> Option.map string
+              |> Option.defaultValue "" = eventType)))
+    matchingEntries
+        |> List.collect (fun ev ->
+            let allEntries = Graph.bfsReachable Call Fwd [ev.CodeEntryName] graph
+            allEntries
+            |> Seq.collect (fun entryName ->
+                    match graph.Entries.TryFind entryName with
+                    | None -> []
+                    | Some entry ->
+                        entry.VarAccesses
+                        |> List.filter (fun va ->
+                            not va.IsWrite && va.Kind = Self && va.TargetObj.IsNone
+                            && not (isBuiltinVar va.Field))
+                        |> List.map (fun va -> qualifyField va.Field va.DsMapKey))
+                |> Seq.toList)
+        |> List.distinct
+
+/// Determine topological ordering of code entries within an event.
+let private buildCallOrder (graph: Graph) (eventCodeEntry: string) : Map<string, int> =
+    let order = Dictionary<string, int>()
+    let visited = HashSet<string>()
+    let queue = Queue<string>()
+    let mutable idx = 0
+    if visited.Add(eventCodeEntry) then
+        order.[eventCodeEntry] <- idx
+        idx <- idx + 1
+        queue.Enqueue(eventCodeEntry)
+    while queue.Count > 0 do
+        let cur = queue.Dequeue()
+        for callee in Graph.neighbors Call Fwd cur graph do
+            if visited.Add(callee) then
+                order.[callee] <- idx
+                idx <- idx + 1
+                queue.Enqueue(callee)
+    order |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq
+
+// ── Queries ───────────────────────────────────────────────────
+
 /// Analyze cross-event field define/use flow for an object.
-let analyzeEventFlow (ctx: AnalysisContext) (targetObj: string) : EventFlowResult =
-    let scope = buildTargetScope ctx targetObj
+let analyzeEventFlow (graph: Graph) (targetObj: string) (chain: string list) =
 
     // Collect events from the effective events (includes inherited chain)
-    let ee = analyzeEffectiveEvents ctx targetObj
+    let events, _ = analyzeEffectiveEvents graph targetObj chain
 
-    let entries = ResizeArray<EventFlowEntry>()
+    let entries = ResizeArray<_>()
 
-    for ev in ee.Events do
-        // Get the code entry for this object's layer (if it owns one)
+    for ev in events do
         let ownLayer =
             ev.Layers |> List.tryFind (fun l -> l.ObjectName = targetObj)
         let entryName =
             match ownLayer with
             | Some l -> l.CodeEntryName
             | None ->
-                // Use the first available layer (closest ancestor)
                 match ev.Layers with
                 | l :: _ -> l.CodeEntryName
                 | [] -> ""
 
         if entryName <> "" then
             // BFS from this event into called scripts
-            let allEntries = HashSet<string>()
-            let q = Queue<string>()
-            allEntries.Add(entryName) |> ignore
-            q.Enqueue(entryName)
-            while q.Count > 0 do
-                let cur = q.Dequeue()
-                match ctx.CallGraph.TryFind cur with
-                | Some callees ->
-                    for callee in callees do
-                        if allEntries.Add(callee) then q.Enqueue(callee)
-                | None -> ()
+            let allEntries = Graph.bfsReachable Call Fwd [entryName] graph
 
-            let defines = ResizeArray<EventFieldDef>()
-            let uses = ResizeArray<EventFieldUse>()
+            let defines = ResizeArray<_>()
+            let uses = ResizeArray<_>()
 
             for entry in allEntries do
-                match ctx.EntryIndex.TryFind entry with
+                match graph.Entries.TryFind entry with
                 | None -> ()
                 | Some ce ->
                     for va in ce.VarAccesses do
                         if va.Kind = Self && va.TargetObj.IsNone
                            && not (isBuiltinVar va.Field) then
                             if va.IsWrite then
-                                defines.Add({
+                                defines.Add({|
                                     FieldName = va.Field
                                     DsMapKey = va.DsMapKey
                                     WrittenExpr = va.WrittenExpr
                                     SourceLine = va.SourceLine
                                     CodeEntryName = entry
-                                })
+                                |})
                             else
-                                uses.Add({
+                                uses.Add({|
                                     FieldName = va.Field
                                     DsMapKey = va.DsMapKey
                                     ReadContext = va.ReadContext
                                     SourceLine = va.SourceLine
                                     CodeEntryName = entry
-                                })
+                                |})
 
-            entries.Add({
+            entries.Add({|
                 EventName = ev.EventName
-                CodeEntryName = entryName
                 Defines =
                     defines |> Seq.toList
                     |> List.distinctBy (fun d -> d.FieldName, d.DsMapKey)
                 Uses =
                     uses |> Seq.toList
                     |> List.distinctBy (fun u -> u.FieldName, u.DsMapKey)
-            })
+            |})
 
     // Sort by event execution order
     let sortedEntries =
@@ -938,7 +481,7 @@ let analyzeEventFlow (ctx: AnalysisContext) (targetObj: string) : EventFlowResul
                 defineMap.[qf] <- entry.EventName
 
     // Build dependencies + unresolved
-    let deps = ResizeArray<CrossEventDep>()
+    let deps = ResizeArray<_>()
     let unresolved = HashSet<string>()
 
     for entry in sortedEntries do
@@ -947,302 +490,446 @@ let analyzeEventFlow (ctx: AnalysisContext) (targetObj: string) : EventFlowResul
             match defineMap.TryGetValue qf with
             | true, producerEvent ->
                 if producerEvent <> entry.EventName then
-                    deps.Add({
+                    deps.Add({|
                         ConsumerEvent = entry.EventName
                         ProducerEvent = producerEvent
                         QualifiedField = qf
-                    })
+                    |})
             | _ ->
-                // Also check bare field (without key) as producer
                 match defineMap.TryGetValue u.FieldName with
                 | true, producerEvent ->
                     if producerEvent <> entry.EventName then
-                        deps.Add({
+                        deps.Add({|
                             ConsumerEvent = entry.EventName
                             ProducerEvent = producerEvent
                             QualifiedField = qf
-                        })
+                        |})
                 | _ ->
                     unresolved.Add(qf) |> ignore
 
-    { TargetObject = targetObj
-      AncestorChain = scope.AncestorChain
-      Events = sortedEntries
-      Dependencies =
-        deps |> Seq.toList
-        |> List.distinctBy (fun d -> d.ConsumerEvent, d.QualifiedField)
-        |> List.sortBy (fun d -> eventOrder d.ConsumerEvent, d.QualifiedField)
-      Unresolved = unresolved |> Seq.toList |> List.sort }
+    sortedEntries,
+    (deps |> Seq.toList
+     |> List.distinctBy (fun d -> d.ConsumerEvent, d.QualifiedField)
+     |> List.sortBy (fun d -> eventOrder d.ConsumerEvent, d.QualifiedField)),
+    (unresolved |> Seq.toList |> List.sort)
 
+/// Analyze field conflicts — fields written by 2+ distinct scripts in the same event.
+let analyzeFieldConflicts (graph: Graph) (objName: string) (eventFilter: string option) =
+    let details = collectObjectWriteDetails graph objName
+    let filtered =
+        match eventFilter with
+        | Some ev -> details |> Seq.filter (fun d -> d.EventName = ev) |> Seq.toList
+        | None -> details |> Seq.toList
 
-// ═══════════════════════════════════════════════════════════════════
-// 5. FORMATTERS
-// ═══════════════════════════════════════════════════════════════════
+    let conflicts =
+        filtered
+        |> List.groupBy (fun d -> d.EventName, d.QualifiedField)
+        |> List.choose (fun ((ev, qf), writes) ->
+            let distinctScripts = writes |> List.map (fun w -> w.CodeEntryName) |> List.distinct
+            if distinctScripts.Length >= 2 then
+                let eventRootEntry =
+                    Graph.objectEvents graph objName
+                    |> List.tryFind (fun e -> e.EventName = ev)
+                    |> Option.map (fun e -> e.CodeEntryName)
+                let callOrder =
+                    match eventRootEntry with
+                    | Some root -> buildCallOrder graph root
+                    | None -> Map.empty
+                let maxOrder = distinctScripts |> List.map (fun s -> callOrder |> Map.tryFind s |> Option.defaultValue 0) |> List.max
+                let writers =
+                    writes
+                    |> List.map (fun w -> w.CodeEntryName, w)
+                    |> List.distinctBy (fun (ce, _) -> ce)
+                    |> List.sortBy (fun (ce, _) -> callOrder |> Map.tryFind ce |> Option.defaultValue 0)
+                    |> List.map (fun (ce, w) ->
+                        let ord = callOrder |> Map.tryFind ce |> Option.defaultValue 0
+                        {| Script = ce; Expr = w.WrittenExpr; Line = w.SourceLine; IsWinner = (ord = maxOrder) |})
+                Some {| QualifiedField = qf; EventName = ev; Writers = writers |}
+            else None)
+        |> List.sortBy (fun c -> c.EventName, c.QualifiedField)
 
-let formatHybridVerify (result: HybridVerifyResult) : string =
-    let sb = System.Text.StringBuilder()
-    let ln (s: string) = sb.AppendLine(s) |> ignore
-    let blank () = sb.AppendLine("") |> ignore
+    conflicts
 
-    ln (fmtH1 $"Hybrid Verify: {result.ChildObject} reconstructs {result.ParentObject}")
-    blank ()
+// ── Shared pipeline helpers (used by both analyzeHybridVerify and analyzePlanVerify) ───────
 
-    let childChain = result.ChildAncestorChain |> String.concat " → "
-    let parentChain = result.ParentAncestorChain |> String.concat " → "
-    ln (fmtMeta $"Child chain:  {childChain}")
-    ln (fmtMeta $"Parent chain: {parentChain}")
-    blank ()
+/// Collect writes for `obj` and all ancestors in `chain`, merging into one map.
+let private collectObjectWritesWithChain (graph: Graph) (obj: string) (chain: string list) =
+    let writes = collectObjectWrites graph obj
+    for ancestor in chain do
+        if ancestor <> obj then
+            let w = collectObjectWrites graph ancestor
+            for kv in w do
+                if not (writes.ContainsKey kv.Key) then
+                    writes.[kv.Key] <- kv.Value
+    writes
 
-    let pct = result.CoverageRatio * 100.0
-    let coverageLine = sprintf "Coverage: %.1f%%  (%d child writes, %d parent external reads)" pct result.ChildWriteCount result.ParentExternalReadCount
-    ln (fmtMeta coverageLine)
-    let covered = result.ParentExternalReadCount - result.MissingFields.Length
-    let trueMissing = result.MissingFields |> List.filter (fun m -> not m.IsExternalOnly)
-    let externalOnly = result.MissingFields |> List.filter (fun m -> m.IsExternalOnly)
-    ln (fmtItem $"Covered: {covered}   Missing: {trueMissing.Length}   External-only: {externalOnly.Length}   Extra: {result.ExtraFields.Length}")
-    blank ()
+/// Compute missing fields: fields in `parentReadSet` not covered by `writeSet`.
+let private computeMissingFields
+    (parentReadSet: Set<string>)
+    (writeSet: Set<string>)
+    (parentReads: Dictionary<string, ResizeArray<string>>)
+    (parentWrites: Dictionary<string, ResizeArray<string>>)
+    : MissingField list =
+    Set.difference parentReadSet writeSet
+    |> Set.toList
+    |> List.map (fun qf ->
+        let consumers =
+            match parentReads.TryGetValue qf with
+            | true, lst -> lst |> Seq.toList
+            | _ -> []
+        let parentEvents =
+            match parentWrites.TryGetValue qf with
+            | true, lst -> lst |> Seq.toList |> List.distinct
+            | _ -> []
+        { QualifiedField = qf
+          ConsumerCount = consumers.Length
+          SampleConsumers = consumers |> List.truncate 5 |> List.map fmtEntry
+          ParentWriteEvents = parentEvents
+          IsExternalOnly = parentEvents.IsEmpty })
+    |> List.sortBy (fun m -> m.IsExternalOnly, -m.ConsumerCount)
 
-    // True missing fields — parent writes these, child must reconstruct
-    if not trueMissing.IsEmpty then
-        ln (fmtH2 $"TRUE MISSING ({trueMissing.Length})")
-        ln (fmtItem "(Parent writes these fields AND external code reads them — child MUST reconstruct)")
-        blank ()
-        for m in trueMissing do
-            let parentSrc = m.ParentWriteEvents |> String.concat ", "
-            ln (fmtItem $"{m.QualifiedField}  ({m.ConsumerCount} consumers, parent writes in: {parentSrc})")
-            for c in m.SampleConsumers do
-                ln (fmtSubItem $"← {c}")
-        blank ()
+/// Compute extra fields: fields in `writeSet` not read by `parentReadSet`.
+let private computeExtraFields
+    (writeSet: Set<string>)
+    (parentReadSet: Set<string>)
+    (getEvents: string -> string list)
+    : ExtraField list =
+    Set.difference writeSet parentReadSet
+    |> Set.toList
+    |> List.map (fun qf -> { QualifiedField = qf; ChildWriteEvents = getEvents qf })
+    |> List.sortBy (fun e -> e.QualifiedField)
 
-    // External-only missing fields — parent itself doesn't write these
-    if not externalOnly.IsEmpty then
-        ln (fmtH2 $"EXTERNAL ONLY ({externalOnly.Length})")
-        ln (fmtItem "(External code reads these from parent, but parent itself never writes them.")
-        ln (fmtItem " Populated by external scripts via with(instance)/dot-access — NOT child's responsibility)")
-        blank ()
-        for m in externalOnly do
-            ln (fmtItem $"{m.QualifiedField}  ({m.ConsumerCount} consumers)")
-            for c in m.SampleConsumers do
-                ln (fmtSubItem $"← {c}")
-        blank ()
+/// Compute ds_map traversal gaps: wildcard reads in parent that missing keys in `writeSet`.
+let private computeDsMapTraversals
+    (graph: Graph)
+    (parentObj: string)
+    (parentWrites: Dictionary<string, ResizeArray<string>>)
+    (writeSet: Set<string>)
+    : DsMapTraversal list =
+    let wildcardReads = Dictionary<string, ResizeArray<string>>()
+    let parentChain_ = Graph.ancestorChain graph parentObj
+    let parentLineage_ = Select.eval graph (Select.lineage parentObj)
+    let _, _, parentExtRefs_ = analyzeFields graph parentObj parentChain_ parentLineage_ System.Int32.MaxValue
+    for ref_ in parentExtRefs_ do
+        if not ref_.Va.IsWrite && ref_.Va.DsMapKey = Some "*" then
+            match wildcardReads.TryGetValue ref_.Va.Field with
+            | true, lst ->
+                if not (lst.Contains ref_.EntryName) then lst.Add(ref_.EntryName)
+            | _ ->
+                let lst = ResizeArray<string>()
+                lst.Add(ref_.EntryName)
+                wildcardReads.[ref_.Va.Field] <- lst
+    wildcardReads
+    |> Seq.toList
+    |> List.map (fun kv ->
+        let handleField = kv.Key
+        let consumers = kv.Value |> Seq.toList |> List.map fmtEntry
+        let parentKeys =
+            extractKeysFor handleField parentWrites.Keys
+            |> Seq.toList |> List.distinct |> List.sort
+        let childKeys =
+            extractKeysFor handleField writeSet |> Set.ofSeq
+        let missingKeys =
+            parentKeys |> List.filter (fun k -> not (childKeys.Contains k))
+        { HandleField = handleField
+          TraversalConsumers = consumers
+          ParentKeys = parentKeys
+          MissingKeys = missingKeys })
+    |> List.sortByDescending (fun t -> t.MissingKeys.Length)
 
-    if result.MissingFields.IsEmpty then
-        ln (fmtH2 "No missing fields")
-        blank ()
+/// Verify that a child object's field writes satisfy the external read
+/// contracts of a parent object it partially reconstructs.
+let analyzeHybridVerify
+    (graph: Graph)
+    (childObj: string)
+    (parentObj: string)
+    =
+
+    let childChain = Graph.ancestorChain graph childObj
+    let parentChain = Graph.ancestorChain graph parentObj
+
+    // 1. Collect child writes (all events)
+    let childWrites = collectObjectWritesWithChain graph childObj childChain
+    let childWriteSet = childWrites.Keys |> Set.ofSeq
+
+    // 2. Collect parent external reads
+    let parentReads = collectExternalReads graph parentObj
+    let parentReadSet = parentReads.Keys |> Set.ofSeq
+
+    // 3. Collect parent writes (for provenance)
+    let parentWrites = collectObjectWritesWithChain graph parentObj parentChain
+
+    // 4. Missing fields
+    let missingFields = computeMissingFields parentReadSet childWriteSet parentReads parentWrites
+
+    // 5. Extra fields
+    let extraFields =
+        computeExtraFields childWriteSet parentReadSet (fun qf ->
+            match childWrites.TryGetValue qf with
+            | true, lst -> lst |> Seq.toList |> List.distinct
+            | _ -> [])
+
+    // 6. EPO prerequisite analysis
+    let epoPrereqs =
+        Graph.objectEvents graph childObj
+        |> List.collect (fun ev ->
+            match graph.Entries.TryFind ev.CodeEntryName with
+            | None -> []
+            | Some ce ->
+                ce.EventPerformObjects
+                |> List.map (fun epo ->
+                    let selfReads =
+                        getEpoEventSelfReads graph epo.ObjectName epo.EventType epo.EventSubtype
+                    let missing =
+                        selfReads
+                        |> List.filter (fun f -> not (childWriteSet.Contains f))
+                    { EpoTarget = epo.ObjectName
+                      EpoEventType = epo.EventType
+                      EpoEventSubtype = epo.EventSubtype
+                      CallerEntry = ev.CodeEntryName
+                      RequiredFields = selfReads
+                      MissingFields = missing })
+                |> List.filter (fun p -> not p.RequiredFields.IsEmpty))
+
+    // 7. Write-fidelity analysis
+    let overlappingFields = Set.intersect childWriteSet (parentWrites.Keys |> Set.ofSeq)
+    let parentWriteDetails = collectObjectWriteDetails graph parentObj
+    for ancestor in parentChain do
+        if ancestor <> parentObj then
+            parentWriteDetails.AddRange(collectObjectWriteDetails graph ancestor)
+    let childWriteDetails = collectObjectWriteDetails graph childObj
+    for ancestor in childChain do
+        if ancestor <> childObj then
+            childWriteDetails.AddRange(collectObjectWriteDetails graph ancestor)
+    let writeFidelity =
+        overlappingFields
+        |> Set.toList
+        |> List.map (fun qf ->
+            let pWrites =
+                parentWriteDetails
+                |> Seq.filter (fun w -> w.QualifiedField = qf)
+                |> Seq.toList
+                |> List.distinctBy (fun w -> w.EventName, w.WrittenExpr)
+            let cWrites =
+                childWriteDetails
+                |> Seq.filter (fun w -> w.QualifiedField = qf)
+                |> Seq.toList
+                |> List.distinctBy (fun w -> w.EventName, w.WrittenExpr)
+            { QualifiedField = qf
+              ParentWrites = pWrites
+              ChildWrites = cWrites
+              Fidelity = classifyFidelity pWrites cWrites })
+        |> List.sortBy (fun e ->
+            match e.Fidelity with
+            | FullDiverge  -> 0
+            | ExprDiffers  -> 1
+            | EventDiffers -> 2
+            | Match        -> 3
+            , e.QualifiedField)
+
+    // 8. ds_map traversal analysis
+    let dsMapTraversals = computeDsMapTraversals graph parentObj parentWrites childWriteSet
+
+    // 9. Coverage ratio
+    let covered = Set.intersect childWriteSet parentReadSet
+    let coverageRatio =
+        if parentReadSet.IsEmpty then 1.0
+        else float covered.Count / float parentReadSet.Count
+
+    {| MissingFields = missingFields
+       ExtraFields = extraFields
+       EpoPrerequisites = epoPrereqs
+       WriteFidelity = writeFidelity
+       DsMapTraversals = dsMapTraversals
+       ParentExternalReadCount = parentReadSet.Count
+       ChildWriteCount = childWriteSet.Count
+       CoverageRatio = coverageRatio |}
+
+/// Verify planned writes against parent contracts.
+let analyzePlanVerify
+    (graph: Graph)
+    (parentObj: string)
+    (plannedWriteLines: string list)
+    =
+
+    let parentChain = Graph.ancestorChain graph parentObj
+
+    // Parse planned writes
+    let parseLine (line: string) : (string option * string) option =
+        let trimmed = line.Trim()
+        if trimmed = "" || trimmed.StartsWith("#") then None
+        else
+            let colonIdx = trimmed.IndexOf(':')
+            if colonIdx > 0 && not (trimmed.[colonIdx - 1] = '"') then
+                let beforeColon = trimmed.[..colonIdx - 1]
+                if System.Char.IsUpper(beforeColon.[0]) then
+                    Some (Some beforeColon, trimmed.[colonIdx + 1..])
+                else
+                    Some (None, trimmed)
+            else
+                Some (None, trimmed)
+
+    let parsedWrites =
+        plannedWriteLines
+        |> List.choose parseLine
+
+    let plannedWriteSet =
+        parsedWrites |> List.map snd |> Set.ofList
+
+    let plannedWritesByField = Dictionary<string, ResizeArray<string>>()
+    for (evOpt, field) in parsedWrites do
+        let ev = evOpt |> Option.defaultValue "(unspecified)"
+        match plannedWritesByField.TryGetValue field with
+        | true, lst -> if not (lst.Contains ev) then lst.Add(ev)
+        | _ ->
+            let lst = ResizeArray<string>()
+            lst.Add(ev)
+            plannedWritesByField.[field] <- lst
+
+    // Parent external reads
+    let parentReads = collectExternalReads graph parentObj
+    let parentReadSet = parentReads.Keys |> Set.ofSeq
+
+    // Parent writes (for provenance)
+    let parentWrites = collectObjectWritesWithChain graph parentObj parentChain
+
+    // Missing fields
+    let missingFields = computeMissingFields parentReadSet plannedWriteSet parentReads parentWrites
 
     // Extra fields
-    if not result.ExtraFields.IsEmpty then
-        ln (fmtH2 $"EXTRA FIELDS ({result.ExtraFields.Length})")
-        ln (fmtItem "(Child writes but no parent external reader — may be intentional)")
-        blank ()
-        for e in result.ExtraFields do
-            let events = e.ChildWriteEvents |> String.concat ", "
-            ln (fmtItem $"{e.QualifiedField}  (written in: {events})")
-        blank ()
+    let extraFields =
+        computeExtraFields plannedWriteSet parentReadSet (fun qf ->
+            match plannedWritesByField.TryGetValue qf with
+            | true, lst -> lst |> Seq.toList |> List.distinct
+            | _ -> [])
 
-    // EPO prerequisites
-    if not result.EpoPrerequisites.IsEmpty then
-        ln (fmtH2 $"EPO PREREQUISITES ({result.EpoPrerequisites.Length} calls)")
-        ln (fmtItem "(Fields read by event_perform_object target — child must set these)")
-        blank ()
-        for p in result.EpoPrerequisites do
-            let caller = fmtEntry p.CallerEntry
-            ln (fmtItem $"{caller} → epo({p.EpoTarget}, {p.EpoEventType}, {p.EpoEventSubtype})")
-            let reqStr = p.RequiredFields |> List.truncate 20 |> String.concat ", "
-            ln (fmtSubItem $"Required ({p.RequiredFields.Length}): {reqStr}")
-            if not p.MissingFields.IsEmpty then
-                let missStr = p.MissingFields |> String.concat ", "
-                ln (fmtSubItem $"⚠ MISSING ({p.MissingFields.Length}): {missStr}")
-            else
-                ln (fmtSubItem "✓ All prerequisites satisfied")
-        blank ()
+    // ds_map traversal analysis
+    let dsMapTraversals = computeDsMapTraversals graph parentObj parentWrites plannedWriteSet
 
-    // Write fidelity
-    if not result.WriteFidelity.IsEmpty then
-        let countMatch       = result.WriteFidelity |> List.filter (fun e -> e.Fidelity = Match)       |> List.length
-        let countExprDiff    = result.WriteFidelity |> List.filter (fun e -> e.Fidelity = ExprDiffers) |> List.length
-        let countEventDiff   = result.WriteFidelity |> List.filter (fun e -> e.Fidelity = EventDiffers)|> List.length
-        let countFullDiverge = result.WriteFidelity |> List.filter (fun e -> e.Fidelity = FullDiverge) |> List.length
-        ln (fmtH2 $"WRITE FIDELITY ({result.WriteFidelity.Length} overlapping fields)")
-        ln (fmtItem "(Side-by-side comparison of child vs parent write expressions)")
-        ln (fmtItem $"✓ Match: {countMatch}   ⚠ ExprDiffers: {countExprDiff}   ⏱ EventDiffers: {countEventDiff}   ✗ FullDiverge: {countFullDiverge}")
-        // Conditional write summary
-        let allWrites = result.WriteFidelity |> List.collect (fun e -> e.ParentWrites @ e.ChildWrites)
-        let conditionalCount = allWrites |> List.filter (fun w -> w.ConditionContext.IsSome) |> List.length
-        if conditionalCount > 0 then
-            ln (fmtItem $"⑂ Conditional writes: {conditionalCount}/{allWrites.Length}")
-        blank ()
+    // Coverage
+    let covered = Set.intersect plannedWriteSet parentReadSet
+    let coverageRatio =
+        if parentReadSet.IsEmpty then 1.0
+        else float covered.Count / float parentReadSet.Count
 
-        // Show non-Match entries in detail
-        let diverged = result.WriteFidelity |> List.filter (fun e -> e.Fidelity <> Match)
-        if not diverged.IsEmpty then
-            ln (fmtH3 "Diverged fields:")
-            blank ()
-            for entry in diverged do
-                let tag =
-                    match entry.Fidelity with
-                    | ExprDiffers  -> "⚠ EXPR"
-                    | EventDiffers -> "⏱ EVENT"
-                    | FullDiverge  -> "✗ FULL"
-                    | Match        -> "✓"
-                ln (fmtItem $"[{tag}] {entry.QualifiedField}")
-                for pw in entry.ParentWrites do
-                    let expr = pw.WrittenExpr |> Option.map sanitizeStr |> Option.defaultValue "(?)"
-                    let via = if pw.ViaScript then $" (via {fmtEntry pw.CodeEntryName})" else ""
-                    let cond = pw.ConditionContext |> Option.map (fun c -> $" [if {sanitizeStr c}]") |> Option.defaultValue ""
-                    let src = fmtSourceRef pw.CodeEntryName pw.SourceLine
-                    ln (fmtSubItem $"parent: {pw.EventName} := {expr}{via}{cond}{src}")
-                for cw in entry.ChildWrites do
-                    let expr = cw.WrittenExpr |> Option.map sanitizeStr |> Option.defaultValue "(?)"
-                    let via = if cw.ViaScript then $" (via {fmtEntry cw.CodeEntryName})" else ""
-                    let cond = cw.ConditionContext |> Option.map (fun c -> $" [if {sanitizeStr c}]") |> Option.defaultValue ""
-                    let src = fmtSourceRef cw.CodeEntryName cw.SourceLine
-                    ln (fmtSubItem $"child:  {cw.EventName} := {expr}{via}{cond}{src}")
-                blank ()
+    {| MissingFields = missingFields
+       ExtraFields = extraFields
+       EpoPrerequisites = []
+       WriteFidelity = []
+       DsMapTraversals = dsMapTraversals
+       ParentExternalReadCount = parentReadSet.Count
+       ChildWriteCount = plannedWriteSet.Count
+       CoverageRatio = coverageRatio |}
 
-        // Summary of matching fields (compact)
-        let matched = result.WriteFidelity |> List.filter (fun e -> e.Fidelity = Match)
-        if not matched.IsEmpty then
-            let matchNames = matched |> List.map (fun e -> e.QualifiedField) |> String.concat ", "
-            ln (fmtItem $"Matching fields: {matchNames}")
-            blank ()
+/// Simulate what inheriting from `parentObj` would look like for each event.
+let analyzeSimulateInherit (graph: Graph) (parentObj: string) (eventFilter: string option) : InheritSimulation list =
+    let chain = Graph.ancestorChain graph parentObj
+    let events, _ = analyzeEffectiveEvents graph parentObj chain
 
-    // ds_map traversals
-    if not result.DsMapTraversals.IsEmpty then
-        ln (fmtH2 $"DS_MAP TRAVERSALS ({result.DsMapTraversals.Length} maps)")
-        ln (fmtItem "(External code iterates ALL keys via ds_map_find_first/next or ds_map_copy)")
-        blank ()
-        for t in result.DsMapTraversals do
-            let status =
-                if t.MissingKeys.IsEmpty then "✓ All keys covered"
-                else sprintf "⚠ %d/%d keys missing" t.MissingKeys.Length t.ParentKeys.Length
-            ln (fmtItem $"{t.HandleField}  ({status})")
-            for c in t.TraversalConsumers |> List.truncate 5 do
-                ln (fmtSubItem $"← traversed by: {c}")
-            if not t.ParentKeys.IsEmpty then
-                let keyStr = t.ParentKeys |> List.truncate 30 |> String.concat ", "
-                ln (fmtSubItem $"Parent keys ({t.ParentKeys.Length}): {keyStr}")
-            if not t.MissingKeys.IsEmpty then
-                let missStr = t.MissingKeys |> String.concat ", "
-                ln (fmtSubItem $"⚠ Child missing: {missStr}")
-            blank ()
+    let targetEvents =
+        match eventFilter with
+        | Some ev -> events |> List.filter (fun e -> e.EventName = ev)
+        | None -> events
 
-    sb.ToString()
+    let simulations =
+        targetEvents
+        |> List.map (fun ev ->
+            let parentLayerOpt = ev.Layers |> List.tryFind (fun l -> l.ObjectName = parentObj)
+            let kind = parentLayerOpt |> Option.map (fun l -> l.Kind) |> Option.defaultValue Defined
 
+            let layers =
+                ev.Layers
+                |> List.map (fun layer ->
+                    let details = collectObjectWriteDetails graph layer.ObjectName
+                    let evDetails = details |> Seq.filter (fun d -> d.EventName = ev.EventName) |> Seq.toList
 
-let formatEventFlow (result: EventFlowResult) : string =
-    let sb = System.Text.StringBuilder()
-    let ln (s: string) = sb.AppendLine(s) |> ignore
-    let blank () = sb.AppendLine("") |> ignore
+                    let scriptCalls =
+                        match graph.Entries.TryFind layer.CodeEntryName with
+                        | Some ce -> ce.ScriptCalls |> List.map (fun sc -> sc.CalleeName) |> List.distinct
+                        | None -> []
 
-    ln (fmtH1 $"Event Flow: {result.TargetObject}")
-    blank ()
-    let ancestors = result.AncestorChain |> String.concat " → "
-    ln (fmtMeta $"Ancestors: {ancestors}")
-    ln (fmtMeta $"Events: {result.Events.Length}   Dependencies: {result.Dependencies.Length}   Unresolved: {result.Unresolved.Length}")
-    blank ()
+                    let dispatches =
+                        match graph.Entries.TryFind layer.CodeEntryName with
+                        | Some ce ->
+                            ce.EventPerforms
+                            |> List.map (fun ep ->
+                                match System.Int32.TryParse(ep.EventSubtype) with
+                                | true, n -> $"event_user({n}) \u2192 Other_{n + 10}"
+                                | _ -> $"event_perform({ep.EventType}, {ep.EventSubtype})")
+                        | None -> []
 
-    // Per-event define/use
-    for ev in result.Events do
-        let defCount = ev.Defines.Length
-        let useCount = ev.Uses.Length
-        ln (fmtH2 $"{ev.EventName}  (defines: {defCount}, uses: {useCount})")
-        blank ()
+                    { ObjectName = layer.ObjectName
+                      Kind = layer.Kind
+                      WriteCount = evDetails.Length
+                      ShadowedFromPrior = []
+                      NewFieldCount = 0
+                      ScriptCalls = scriptCalls
+                      EventDispatches = dispatches })
 
-        if not ev.Defines.IsEmpty then
-            ln (fmtH3 "DEFINES:")
-            for d in ev.Defines |> List.sortBy (fun d -> d.FieldName) do
-                let qf = qualifyField d.FieldName d.DsMapKey
-                let expr =
-                    d.WrittenExpr
-                    |> Option.map (fun e -> " := " + sanitizeStr e)
-                    |> Option.defaultValue ""
-                let src = fmtSourceRef d.CodeEntryName d.SourceLine
-                ln (fmtSubItem $"W  {qf}{expr}{src}")
+            let mutable layersMut = layers |> List.toArray
+            for i in 1 .. layersMut.Length - 1 do
+                if layersMut.[i].Kind = Extends then
+                    let priorObj = layersMut.[i-1].ObjectName
+                    let curObj = layersMut.[i].ObjectName
+                    let priorDetails = collectObjectWriteDetails graph priorObj |> Seq.filter (fun d -> d.EventName = ev.EventName) |> Seq.toList
+                    let curDetails = collectObjectWriteDetails graph curObj |> Seq.filter (fun d -> d.EventName = ev.EventName) |> Seq.toList
+                    let priorFields = priorDetails |> List.map (fun d -> d.QualifiedField) |> Set.ofList
+                    let curFields = curDetails |> List.map (fun d -> d.QualifiedField) |> Set.ofList
+                    let shadowed =
+                        Set.intersect priorFields curFields
+                        |> Set.toList
+                        |> List.choose (fun qf ->
+                            let pw = priorDetails |> List.tryFind (fun d -> d.QualifiedField = qf)
+                            let cw = curDetails |> List.tryFind (fun d -> d.QualifiedField = qf)
+                            match pw, cw with
+                            | Some p, Some c ->
+                                Some { QualifiedField = qf
+                                       ParentExpr = p.WrittenExpr; ParentLine = p.SourceLine; ParentObj = priorObj
+                                       ChildExpr = c.WrittenExpr; ChildLine = c.SourceLine; ChildObj = curObj }
+                            | _ -> None)
+                    let newCount = (curFields - priorFields).Count
+                    layersMut.[i] <- { layersMut.[i] with ShadowedFromPrior = shadowed; NewFieldCount = newCount }
 
-        if not ev.Uses.IsEmpty then
-            ln (fmtH3 "USES:")
-            for u in ev.Uses |> List.sortBy (fun u -> u.FieldName) do
-                let qf = qualifyField u.FieldName u.DsMapKey
-                let src = fmtSourceRef u.CodeEntryName u.SourceLine
-                ln (fmtSubItem $"R  {qf}{src}")
+            let lostBehaviors =
+                if kind = Overrides then
+                    let parentIdx = ev.Layers |> List.tryFindIndex (fun l -> l.ObjectName = parentObj)
+                    match parentIdx with
+                    | Some pi when pi > 0 ->
+                        let priorLayer = ev.Layers.[pi - 1]
+                        match graph.Entries.TryFind priorLayer.CodeEntryName with
+                        | Some ce ->
+                            let scriptLost = ce.ScriptCalls |> List.map (fun sc ->
+                                { Description = $"{sc.CalleeName}()"; Kind = "script_call" })
+                            let dispatchLost = ce.EventPerforms |> List.map (fun ep ->
+                                let desc =
+                                    match System.Int32.TryParse(ep.EventSubtype) with
+                                    | true, n -> $"event_user({n}) \u2192 Other_{n + 10}"
+                                    | _ -> $"event_perform({ep.EventType}, {ep.EventSubtype})"
+                                { Description = desc; Kind = "event_dispatch" })
+                            scriptLost @ dispatchLost
+                        | None -> []
+                    | _ -> []
+                else []
 
-        blank ()
+            let restoreAdvice =
+                if kind = Extends then
+                    let lastLayer = layersMut |> Array.tryLast
+                    match lastLayer with
+                    | Some l when l.Kind = Extends ->
+                        l.ShadowedFromPrior
+                        |> List.map (fun sf ->
+                            { QualifiedField = sf.QualifiedField
+                              Reason =
+                                let wasExpr = sf.ParentExpr |> Option.defaultValue "?"
+                                $"shadowed by {sf.ChildObj} (was {wasExpr} in {sf.ParentObj})"
+                              SuggestedExpr = sf.ParentExpr })
+                    | _ -> []
+                else []
 
-    // Cross-event dependencies
-    if not result.Dependencies.IsEmpty then
-        ln (fmtH2 $"CROSS-EVENT DEPENDENCIES ({result.Dependencies.Length})")
-        blank ()
-        let byConsumer =
-            result.Dependencies
-            |> List.groupBy (fun d -> d.ConsumerEvent)
-            |> List.sortBy (fun (ev, _) -> eventOrder ev)
-        for evName, deps in byConsumer do
-            ln (fmtLabel $"{evName} requires:")
-            for d in deps do
-                ln (fmtSubItem $"{d.QualifiedField}  ← {d.ProducerEvent}")
-        blank ()
+            { EventName = ev.EventName
+              Kind = kind
+              Layers = layersMut |> Array.toList
+              RestoreAdvice = restoreAdvice
+              LostBehaviors = lostBehaviors })
 
-    // Unresolved
-    if not result.Unresolved.IsEmpty then
-        ln (fmtH2 $"UNRESOLVED READS ({result.Unresolved.Length})")
-        ln (fmtItem "(Read in some event but never written by any event of this object)")
-        for f in result.Unresolved do
-            ln (fmtSubItem $"{f}")
-        blank ()
-
-    sb.ToString()
-
-
-let formatEventFlowSummary (result: EventFlowResult) : string =
-    let sb = System.Text.StringBuilder()
-    let ln (s: string) = sb.AppendLine(s) |> ignore
-    let blank () = sb.AppendLine("") |> ignore
-
-    ln (fmtH1 $"Event Flow Summary: {result.TargetObject}")
-    blank ()
-    let ancestors = result.AncestorChain |> String.concat " → "
-    ln (fmtMeta $"Ancestors: {ancestors}")
-    ln (fmtMeta $"Events: {result.Events.Length}   Dependencies: {result.Dependencies.Length}   Unresolved: {result.Unresolved.Length}")
-    blank ()
-
-    // Compact event table
-    ln (fmtH2 "EVENTS")
-    blank ()
-    if isMd then
-        ln "| Event | Defines | Uses |"
-        ln "|-------|---------|------|"
-        for ev in result.Events do
-            ln $"| {ev.EventName} | {ev.Defines.Length} | {ev.Uses.Length} |"
-    else
-        ln "  Event                Defines  Uses"
-        ln "  ───────────────────  ───────  ────"
-        for ev in result.Events do
-            let name = ev.EventName.PadRight(21)
-            let defs = (string ev.Defines.Length).PadLeft(7)
-            let uses = (string ev.Uses.Length).PadLeft(5)
-            ln $"  {name}{defs}{uses}"
-    blank ()
-
-    // Cross-event dependencies (compact)
-    if not result.Dependencies.IsEmpty then
-        ln (fmtH2 $"CROSS-EVENT DEPENDENCIES ({result.Dependencies.Length})")
-        blank ()
-        let byConsumer =
-            result.Dependencies
-            |> List.groupBy (fun d -> d.ConsumerEvent)
-            |> List.sortBy (fun (ev, _) -> eventOrder ev)
-        for evName, deps in byConsumer do
-            let fields = deps |> List.map (fun d -> d.QualifiedField) |> List.distinct
-            let producers = deps |> List.map (fun d -> d.ProducerEvent) |> List.distinct |> String.concat ", "
-            ln (fmtItem $"{evName} ← {producers}  ({fields.Length} fields)")
-        blank ()
-
-    // Unresolved (always show)
-    if not result.Unresolved.IsEmpty then
-        ln (fmtH2 $"UNRESOLVED READS ({result.Unresolved.Length})")
-        for f in result.Unresolved do
-            ln (fmtSubItem $"{f}")
-        blank ()
-
-    sb.ToString()
+    simulations

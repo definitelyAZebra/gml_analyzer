@@ -10,7 +10,8 @@
 module GmlAnalyzer.AccessView
 
 open GmlAnalyzer.Types
-open GmlAnalyzer.Analysis
+open GmlAnalyzer.Graph
+open GmlAnalyzer.Select
 
 
 // ═══════════════════════════════════════════════════════════════════
@@ -46,113 +47,72 @@ type ClassifiedAccess = {
 }
 
 /// Complete materialized view for a target object.
-type LineageAccessView = {
-    TargetObject: string
-    Lineage:      Set<string>
-    Accesses:     ClassifiedAccess list
-}
 
 
 // ═══════════════════════════════════════════════════════════════════
-// 2. BUILDER
+// 2. BUILDER — Graph + Select
 // ═══════════════════════════════════════════════════════════════════
 
-/// Build a list of classified accesses targeting any object in targetSet.
-/// internalSet determines which owning objects are considered "internal".
+/// Build access view for a specific set of target objects.
+/// Used by diff-objects for dispatch diff (gained/lost ancestors).
 let buildAccessViewForTargets
-    (ctx: AnalysisContext)
-    (targetSet: Set<string>)
-    (internalSet: Set<string>)
+    (graph: Graph) (targetSet: Set<string>) (internalSet: Set<string>)
     : ClassifiedAccess list =
-
     let acc = ResizeArray<ClassifiedAccess>()
 
     let isInternal (owner: string option) =
         match owner with Some o -> internalSet.Contains o | None -> false
 
     let mkAccess entryName mech target detail =
-        let owner, ev = resolveEntryInfo ctx entryName
+        let owner, eventName = Graph.resolveEntryInfo graph entryName
         { CodeEntry    = entryName
           OwnerObject  = owner
-          EventName    = ev
+          EventName    = eventName
           Mechanism    = mech
           TargetObject = target
           Detail       = detail
           IsInternal   = isInternal owner }
 
-    // (1) with(obj) blocks — from pre-built index
     for objName in targetSet do
-        match ctx.WithEdgeIndex.TryFind objName with
-        | Some entries ->
-            for entryName in entries do
-                acc.Add(mkAccess entryName AccessMechanism.WithBlock objName objName)
-        | None -> ()
+        for entryName in Graph.neighbors With Rev objName graph do
+            acc.Add(mkAccess entryName AccessMechanism.WithBlock objName objName)
 
-    // (2) DotAccess — from pre-built index
-    for objName in targetSet do
-        match ctx.DotAccessByTarget.TryFind objName with
-        | Some entries ->
-            for entryName, va in entries do
-                let mech = if va.IsWrite then AccessMechanism.DotWrite else AccessMechanism.DotRead
-                let detail =
-                    if va.IsWrite then
-                        va.WrittenExpr
-                        |> Option.map (fun e -> $"{objName}.{va.Field} := {e}")
-                        |> Option.defaultValue $"{objName}.{va.Field}"
-                    else
-                        va.ReadContext
-                        |> Option.map (fun c -> $"{objName}.{va.Field} in {c}")
-                        |> Option.defaultValue $"{objName}.{va.Field}"
-                acc.Add(mkAccess entryName mech objName detail)
-        | None -> ()
+        for entryName in Graph.neighbors EdgeLabel.DotAccess Rev objName graph do
+            match graph.Entries.TryFind entryName with
+            | Some ce ->
+                for va in ce.VarAccesses do
+                    if va.Kind = AccessKind.DotAccess && va.TargetObj = Some objName then
+                        let mech = if va.IsWrite then AccessMechanism.DotWrite else AccessMechanism.DotRead
+                        let detail =
+                            if va.IsWrite then
+                                va.WrittenExpr
+                                |> Option.map (fun e -> $"{objName}.{va.Field} := {e}")
+                                |> Option.defaultValue $"{objName}.{va.Field}"
+                            else
+                                va.ReadContext
+                                |> Option.map (fun c -> $"{objName}.{va.Field} in {c}")
+                                |> Option.defaultValue $"{objName}.{va.Field}"
+                        acc.Add(mkAccess entryName mech objName detail)
+            | None -> ()
 
-    // (3) EventPerformObject — from pre-built index
-    for objName in targetSet do
-        match ctx.EPOByTarget.TryFind objName with
-        | Some entries ->
-            for entryName, epo in entries do
-                let mech = AccessMechanism.EventPerform(epo.EventType, epo.EventSubtype)
-                let detail = $"event_perform_object({epo.ObjectName}, {epo.EventType}, {epo.EventSubtype})"
-                acc.Add(mkAccess entryName mech epo.ObjectName detail)
-        | None -> ()
+        for entryName in Graph.neighbors EPO Rev objName graph do
+            match graph.Entries.TryFind entryName with
+            | Some ce ->
+                for epo in ce.EventPerformObjects do
+                    if epo.ObjectName = objName then
+                        let mech = AccessMechanism.EventPerform(epo.EventType, epo.EventSubtype)
+                        let detail = $"event_perform_object({epo.ObjectName}, {epo.EventType}, {epo.EventSubtype})"
+                        acc.Add(mkAccess entryName mech epo.ObjectName detail)
+            | None -> ()
 
-    // (4) object_is_ancestor checks — from pre-built index
-    for objName in targetSet do
-        match ctx.AncestorCheckIndex.TryFind objName with
-        | Some entries ->
-            for entryName in entries do
-                acc.Add(mkAccess entryName AccessMechanism.AncestorCheck objName objName)
-        | None -> ()
+        for entryName in Graph.neighbors AncestorCheck Rev objName graph do
+            acc.Add(mkAccess entryName AccessMechanism.AncestorCheck objName objName)
 
     acc
     |> Seq.distinctBy (fun a -> a.CodeEntry, a.Mechanism, a.Detail)
     |> Seq.toList
     |> List.sortBy (fun a -> a.TargetObject, a.CodeEntry)
 
-/// Build a complete access view for the given target object.
-/// Scans all four reference mechanisms in a single pass.
-let buildAccessView (ctx: AnalysisContext) (targetObject: string) : LineageAccessView =
-    let lin = (buildTargetScope ctx targetObject).LineageSet
-    let accesses = buildAccessViewForTargets ctx lin lin
-    { TargetObject = targetObject
-      Lineage      = lin
-      Accesses     = accesses }
-
-
-// ═══════════════════════════════════════════════════════════════════
-// 3. FILTER COMBINATORS
-// ═══════════════════════════════════════════════════════════════════
-
-/// Keep only with-block references.
-let withBlocks (view: LineageAccessView) =
-    view.Accesses |> List.filter (fun a ->
-        match a.Mechanism with AccessMechanism.WithBlock -> true | _ -> false)
-
-/// Keep only event_perform_object references.
-let eventPerforms (view: LineageAccessView) =
-    view.Accesses |> List.filter (fun a ->
-        match a.Mechanism with AccessMechanism.EventPerform _ -> true | _ -> false)
-
-/// Keep only external references (caller not in lineage).
-let externalOnly (accesses: ClassifiedAccess list) =
-    accesses |> List.filter (fun a -> not a.IsInternal)
+/// Convenience wrapper: scans lineageSet and uses it for internal classification.
+let buildAccessView (graph: Graph) (_targetObject: string) (lineageSet: Set<string>) =
+    buildAccessViewForTargets graph lineageSet lineageSet

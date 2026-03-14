@@ -8,14 +8,18 @@ open System
 open System.IO
 open GmlAnalyzer.Types
 open GmlAnalyzer.Extract
-open GmlAnalyzer.Analysis
+open GmlAnalyzer.Graph
+open GmlAnalyzer.Select
+open GmlAnalyzer.Compute
+
+open GmlAnalyzer.Fmt
 open GmlAnalyzer.Query
 open GmlAnalyzer.QueryEvents
 open GmlAnalyzer.QueryDiff
 open GmlAnalyzer.QueryHybrid
 open GmlAnalyzer.QueryProtocol
-open GmlAnalyzer.Report
 open GmlAnalyzer.AccessView
+open GmlAnalyzer.HtmlView
 
 let private sentinel = "---END---"
 
@@ -26,30 +30,75 @@ let private respond (text: string) =
     Console.Out.WriteLine(sentinel)
     Console.Out.Flush()
 
+/// Write HTML to a temp file and respond with the file path.
+let private respondHtml (prefix: string) (html: string) =
+    let path = writeHtml prefix html
+    respond path
+
 let private respondError (msg: string) =
     Console.Out.WriteLine($"ERROR: {msg}")
     Console.Out.WriteLine(sentinel)
     Console.Out.Flush()
 
-let private requireObject (ctx: AnalysisContext) (name: string) =
-    if not (ctx.ObjectByName.ContainsKey name) then
+let private requireObject (graph: Graph) (name: string) =
+    if not (graph.Objects.ContainsKey name) then
         let matches =
-            ctx.Objects
-            |> List.filter (fun o -> o.Name.Contains(name, StringComparison.OrdinalIgnoreCase))
+            graph.Objects
+            |> Map.toList
+            |> List.filter (fun (n, _) -> n.Contains(name, StringComparison.OrdinalIgnoreCase))
             |> List.truncate 20
         let extra =
             if matches.IsEmpty then ""
             else
-                let lines = matches |> List.map (fun o -> $"  {o.Name}") |> String.concat "\n"
+                let lines = matches |> List.map (fun (n, _) -> $"  {n}") |> String.concat "\n"
                 $"\nAvailable objects matching pattern:\n{lines}"
         failwith $"Object '{name}' not found.{extra}"
 
 /// Process a single command line.
-let private dispatch (ctx: AnalysisContext) (_serverData: ServerData) (parts: string list) : unit =
-    // Disable markdown mode for server output
-    Fmt.isMd <- false
-
+let private dispatch (_serverData: ServerData) (graph: Graph) (parts: string list) : unit =
     match parts with
+    | "callers" :: queryName :: _ ->
+        let resolvedTarget =
+            Graph.resolveCallee graph.Entries queryName
+            |> Option.orElse (if graph.Entries.ContainsKey queryName then Some queryName else None)
+        match resolvedTarget with
+        | None ->
+            respondHtml "callers" (renderCallers queryName false [] [])
+        | Some target ->
+            let directSet = Select.eval graph (Select.directCallers target)
+            let transitiveSet = Select.eval graph (Diff(Select.allCallers target, From target))
+            let mkEntry name =
+                let ow, ev = Graph.resolveEntryInfo graph name
+                {| Entry = name; Owner = ow; Event = ev |}
+            respondHtml "callers" (renderCallers target true
+                (directSet |> Set.toList |> List.map mkEntry)
+                (transitiveSet |> Set.toList |> List.map mkEntry))
+
+    | "field-writes" :: fieldName :: _ ->
+        let writes =
+            graph.FieldWriteIndex
+            |> Map.tryFind fieldName
+            |> Option.defaultValue []
+            |> List.sortBy fst
+        respondHtml "field_writes" (renderFieldWrites graph fieldName writes graph.EntryOwner)
+
+    | "query-global" :: varName :: _ ->
+        let collect (index: Map<string, (string * VarAccess) list>) =
+            index
+            |> Map.tryFind varName
+            |> Option.defaultValue []
+            |> List.choose (fun (en, va) ->
+                if va.Kind <> AccessKind.Global then None
+                else
+                    let owner, evName = Graph.resolveEntryInfo graph en
+                    Some {| Entry = en;
+                            Owner = owner |> Option.defaultValue "script";
+                            Event = evName |> Option.defaultValue "";
+                            Access = va |})
+            |> List.sortBy (fun a -> a.Entry)
+        let accesses = collect graph.FieldReadIndex @ collect graph.FieldWriteIndex
+        respondHtml "global" (renderGlobalAccesses varName accesses)
+
     | "query" :: objectName :: rest ->
         let mutable maxDepth = Int32.MaxValue
         let mutable summary = false
@@ -67,65 +116,98 @@ let private dispatch (ctx: AnalysisContext) (_serverData: ServerData) (parts: st
             | _ :: tail -> parseQ tail
             | [] -> ()
         parseQ rest
-        requireObject ctx objectName
-        let a = analyzeFields ctx objectName maxDepth
-        let text =
-            if contracts then formatContracts a
-            elif summary then formatFieldSummary a extOnly
-            else a |> toPresentationModel ctx |> formatText
-        respond text
-
-    | "callers" :: queryName :: _ ->
-        let r = analyzeCallers ctx queryName
-        respond (formatCallers r)
-
-    | "field-writes" :: fieldName :: _ ->
-        let r = analyzeFieldWrites ctx fieldName
-        respond (formatFieldWrites ctx r)
+        requireObject graph objectName
+        let chain = Graph.ancestorChain graph objectName
+        let lineageSet = Select.eval graph (Select.lineage objectName)
+        let fields, intRefs, extRefs = analyzeFields graph objectName chain lineageSet maxDepth
+        if summary then respondHtml "summary" (renderFieldSummary objectName chain lineageSet.Count fields intRefs extRefs extOnly)
+        elif contracts then respondHtml "contracts" (renderContracts objectName lineageSet intRefs extRefs)
+        else
+            respondHtml "query" (renderQuery graph objectName chain lineageSet.Count fields intRefs extRefs)
 
     | "effective-events" :: objectName :: _ ->
-        requireObject ctx objectName
-        respond (formatEffectiveEvents (analyzeEffectiveEvents ctx objectName))
+        requireObject graph objectName
+        let chain = Graph.ancestorChain graph objectName
+        let events, euNodes = analyzeEffectiveEvents graph objectName chain
+        respondHtml "effective_events" (renderEffectiveEvents objectName chain events euNodes)
 
     | "access-view" :: objectName :: _ ->
-        requireObject ctx objectName
-        respond (formatAccessView (buildAccessView ctx objectName))
-
-    | "query-global" :: varName :: _ ->
-        let r = analyzeGlobalAccesses ctx varName
-        respond (formatGlobalAccesses r)
-
-    | "diff-objects" :: obj1 :: obj2 :: _ ->
-        requireObject ctx obj1
-        requireObject ctx obj2
-        respond (formatDiffObjects (analyzeDiffObjects ctx obj1 obj2))
+        requireObject graph objectName
+        let lineage = Select.eval graph (Select.lineage objectName)
+        let accesses = buildAccessView graph objectName lineage
+        respondHtml "access_view" (renderAccessView objectName lineage accesses)
 
     | "protocols" :: objectName :: _ ->
-        requireObject ctx objectName
-        respond (formatProtocols (analyzeProtocols ctx objectName))
+        requireObject graph objectName
+        respondHtml "protocols" (renderProtocols objectName (analyzeProtocols graph objectName))
 
     | "event-matrix" :: objectName :: _ ->
-        requireObject ctx objectName
-        respond (formatEventProtocol (analyzeEventProtocol ctx objectName))
+        requireObject graph objectName
+        let chain = Graph.ancestorChain graph objectName
+        let events = analyzeEventProtocol graph objectName chain
+        respondHtml "event_matrix" (renderEventProtocol objectName chain events)
 
-    | "hybrid-verify" :: childObj :: parentObj :: _ ->
-        requireObject ctx childObj
-        requireObject ctx parentObj
-        respond (formatHybridVerify (analyzeHybridVerify ctx childObj parentObj))
+    | "diff-objects" :: obj1 :: obj2 :: _ ->
+        requireObject graph obj1
+        requireObject graph obj2
+        let anc = diffAncestry graph obj1 obj2
+        let fld = diffFields graph obj1 obj2
+        let evt = diffEvents graph obj1 obj2
+        let act = diffActorImpact fld.ExtRefs1 fld.ExtRefs2 evt.Assignments fld.ValueDiffs
+        let dsp = diffDispatches graph anc.Gained anc.Lost fld.Lineage2
+        let idd = detectIdentityDispatches graph obj1 obj2
+        let fldView = {| OnlyIn1 = fld.OnlyIn1; OnlyIn2 = fld.OnlyIn2
+                         ValueDiffs = fld.ValueDiffs; CommonCount = fld.CommonCount |}
+        respondHtml "diff" (renderDiffObjects obj1 obj2 anc fldView evt act dsp idd)
+
+    | "data-sources" :: entryName :: _ ->
+        let r = analyzeDataSources graph entryName
+        respondHtml "data_sources" (renderDataSources r.TargetEntry r.GlobalReads r.SelfWrites r.AncestorGuards)
+
+    | "reachable-files" :: objNames when not objNames.IsEmpty ->
+        for o in objNames do
+            if not (graph.Objects.ContainsKey o) then
+                failwith $"Object '{o}' not found."
+        let r = analyzeReachableFiles graph objNames
+        respondHtml "reachable_files" (renderReachableFiles r.TargetObjects r.Direct r.CalledScripts r.ExternalActors)
 
     | "event-flow" :: objectName :: rest ->
-        requireObject ctx objectName
+        requireObject graph objectName
         let summary = rest |> List.contains "--summary"
-        let r = analyzeEventFlow ctx objectName
-        respond (if summary then formatEventFlowSummary r else formatEventFlow r)
+        let chain = Graph.ancestorChain graph objectName
+        let events, deps, unresolved = analyzeEventFlow graph objectName chain
+        respondHtml "event_flow" (renderEventFlow objectName chain events deps unresolved summary)
+
+    | "field-conflicts" :: objectName :: rest ->
+        requireObject graph objectName
+        let eventFilter = rest |> List.tryHead
+        let conflicts = analyzeFieldConflicts graph objectName eventFilter
+        respondHtml "field_conflicts" (renderFieldConflicts objectName eventFilter conflicts)
+
+    | "hybrid-verify" :: childObj :: parentObj :: _ ->
+        requireObject graph childObj
+        requireObject graph parentObj
+        let childChain = Graph.ancestorChain graph childObj
+        let parentChain = Graph.ancestorChain graph parentObj
+        let r = analyzeHybridVerify graph childObj parentObj
+        respondHtml "hybrid_verify" (renderHybridVerify childObj parentObj childChain parentChain r)
+
+    | "simulate-inherit" :: parentObj :: rest ->
+        requireObject graph parentObj
+        let eventFilter = rest |> List.tryHead
+        let chain = Graph.ancestorChain graph parentObj
+        let sims = analyzeSimulateInherit graph parentObj eventFilter
+        respondHtml "simulate_inherit" (renderSimulateInherit parentObj chain eventFilter sims)
 
     | "plan-verify" :: parentObj :: specFile :: _ ->
-        requireObject ctx parentObj
+        requireObject graph parentObj
         if not (File.Exists specFile) then
             respondError $"Spec file not found: {specFile}"
         else
             let lines = File.ReadAllLines(specFile) |> Array.toList
-            respond (formatHybridVerify (analyzePlanVerify ctx parentObj lines))
+            let parentChain = Graph.ancestorChain graph parentObj
+            let r = analyzePlanVerify graph parentObj lines
+            respondHtml "plan_verify" (renderHybridVerify "(planned)" parentObj ["(planned)"] parentChain r)
 
     | "ping" :: _ ->
         respond "pong"
@@ -145,6 +227,10 @@ let private dispatch (ctx: AnalysisContext) (_serverData: ServerData) (parts: st
             "  hybrid-verify <child> <parent>"
             "  event-flow <object> [--summary]"
             "  plan-verify <parent> <writes.txt>"
+            "  reachable-files <object1> [object2 ...]"
+            "  field-conflicts <object> [event]"
+            "  simulate-inherit <parent> [event]"
+            "  data-sources <entry>"
             "  ping"
             "  quit"
         ])
@@ -204,9 +290,9 @@ let run (dataWinPath: string) : int =
         eprintfn $"[{fmtElapsed()}] Initializing server mode..."
         let serverData = serverInit dataWinPath factoryHints (fun msg -> eprintfn $"[{fmtElapsed()}] {msg}")
 
-        eprintfn $"[{fmtElapsed()}] Building analysis context..."
-        let ctx = build serverData.Objects serverData.CodeEntries serverData.FieldDecls serverData.ObjectCodeMaps
-        let ctx = { ctx with RegistryHints = registryHints }
+        eprintfn $"[{fmtElapsed()}] Building graph..."
+        let graph = buildGraph serverData.Objects serverData.CodeEntries serverData.FieldDecls serverData.ObjectCodeMaps
+        let graph = { graph with RegistryHints = registryHints }
         if not registryHints.IsEmpty then
             eprintfn $"  Loaded {registryHints.Count} registry hint(s)."
 
@@ -237,7 +323,7 @@ let run (dataWinPath: string) : int =
                         trimmed.Split([| ' '; '\t' |], StringSplitOptions.RemoveEmptyEntries)
                         |> Array.toList
                     try
-                        dispatch ctx serverData parts
+                        dispatch serverData graph parts
                     with ex ->
                         respondError ex.Message
         0

@@ -1,0 +1,8 @@
+# Test planned writes for o_inv_slot
+slot
+name
+Create_0:stack
+Create_0:stackmax
+amount
+price
+grid_id

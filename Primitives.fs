@@ -6,7 +6,9 @@
 module GmlAnalyzer.Primitives
 
 open GmlAnalyzer.Types
-open GmlAnalyzer.Analysis
+open GmlAnalyzer.Graph
+open GmlAnalyzer.Select
+open GmlAnalyzer.Compute
 
 
 // ═══════════════════════════════════════════════════════════════════
@@ -14,98 +16,14 @@ open GmlAnalyzer.Analysis
 // ═══════════════════════════════════════════════════════════════════
 
 /// A single field access attributed to a specific target type.
-/// This is the fundamental unit for protocol extraction.
-type AccessSite = {
-    /// The object type being accessed (the "interface name").
-    /// Source: with-target for Self accesses, TargetObj for DotAccess.
-    TargetType: string
-    /// Field name (without ds_map key).
-    Field: string
-    /// ds_map key if statically resolved (e.g. "Duration").
-    DsMapKey: string option
-    IsWrite: bool
-    /// Code entry that performs this access.
-    Consumer: string
-    /// Object that owns the consumer code entry (if it's an event handler).
-    ConsumerOwner: string option
-    /// How the access is performed.
-    Mechanism: AccessKind
-    WrittenExpr: string option
-    ReadContext: string option
-    /// True for GML engine variables (x, y, image_alpha, etc.).
-    IsBuiltin: bool
-    SourceLine: int
-}
+/// Embeds ScopedAccess + two computed fields (TargetType, IsBuiltin).
+type AccessSiteRec = {| Sa: Compute.ScopedAccess; TargetType: string; IsBuiltin: bool |}
 
 /// Composite field key used in signatures: "field" or "field.key".
-let accessSiteFieldKey (site: AccessSite) =
-    match site.DsMapKey with
-    | Some k -> site.Field + "." + k
-    | None -> site.Field
-
-/// Collect all access sites for a given target object.
-///
-/// Delegates to Analysis.collectScopedAccesses, which uses the full
-/// 5-phase reachability model (Direct, ViaWith, ViaEPO, ViaCall BFS,
-/// calledFromDirect BFS) to discover all code entries that can touch
-/// the target's lineage, then classifies each access as internal or
-/// external.
-let collectAccessSites (ctx: AnalysisContext) (targetObj: string) : AccessSite list =
-    let scope = buildTargetScope ctx targetObj
-    let internalAccesses, externalAccesses =
-        collectScopedAccesses ctx scope (fun _ -> true)
-
-    let toAccessSite (a: ScopedAccess) =
-        { TargetType    = targetObj
-          Field         = a.Va.Field
-          DsMapKey      = a.Va.DsMapKey
-          IsWrite       = a.Va.IsWrite
-          Consumer      = a.EntryName
-          ConsumerOwner = a.OwnerObject
-          Mechanism     = a.Va.Kind
-          WrittenExpr   = a.Va.WrittenExpr
-          ReadContext    = a.Va.ReadContext
-          IsBuiltin     = isBuiltinVar a.Va.Field
-          SourceLine    = a.Va.SourceLine }
-
-    List.append
-        (internalAccesses |> List.map toAccessSite)
-        (externalAccesses |> List.map toAccessSite)
-
-/// Collect all access sites for a target object's entire lineage in one pass.
-///
-/// Unlike collectAccessSites (which builds a separate scope per object,
-/// requiring N scope computations for N lineage members), this builds a
-/// single TargetScope and derives each site's TargetType from the actual
-/// access target (va.TargetObj for explicit targets, OwnerObject for
-/// internal Self accesses).
-let collectAccessSitesForLineage (ctx: AnalysisContext) (targetObj: string) : TargetScope * AccessSite list =
-    let scope = buildTargetScope ctx targetObj
-    let internalAccesses, externalAccesses =
-        collectScopedAccesses ctx scope (fun _ -> true)
-
-    let toAccessSite (a: ScopedAccess) =
-        let targetType =
-            match a.Va.TargetObj with
-            | Some obj -> obj
-            | None -> a.OwnerObject |> Option.defaultValue targetObj
-        { TargetType    = targetType
-          Field         = a.Va.Field
-          DsMapKey      = a.Va.DsMapKey
-          IsWrite       = a.Va.IsWrite
-          Consumer      = a.EntryName
-          ConsumerOwner = a.OwnerObject
-          Mechanism     = a.Va.Kind
-          WrittenExpr   = a.Va.WrittenExpr
-          ReadContext    = a.Va.ReadContext
-          IsBuiltin     = isBuiltinVar a.Va.Field
-          SourceLine    = a.Va.SourceLine }
-
-    scope,
-    List.append
-        (internalAccesses |> List.map toAccessSite)
-        (externalAccesses |> List.map toAccessSite)
-
+let accessSiteFieldKey (site: AccessSiteRec) =
+    match site.Sa.Va.DsMapKey with
+    | Some k -> site.Sa.Va.Field + "." + k
+    | None -> site.Sa.Va.Field
 
 // ═══════════════════════════════════════════════════════════════════
 // 4. ACTOR SIGNATURE — per-consumer field fingerprint
@@ -130,14 +48,14 @@ type ActorSignature = {
 
 /// Build per-consumer signatures from access sites.
 /// Each consumer gets one signature per target type (already filtered before call).
-let extractSignatures (sites: AccessSite list) : ActorSignature list =
+let extractSignatures (sites: AccessSiteRec list) : ActorSignature list =
     sites
-    |> List.groupBy (fun s -> s.Consumer)
+    |> List.groupBy (fun s -> s.Sa.EntryName)
     |> List.map (fun (consumer, accesses) ->
-        let owner = accesses |> List.tryPick (fun a -> a.ConsumerOwner)
+        let owner = accesses |> List.tryPick (fun a -> a.Sa.OwnerObject)
         let mechanism =
             accesses
-            |> List.map (fun a -> a.Mechanism)
+            |> List.map (fun a -> a.Sa.Va.Kind)
             |> List.distinct
             |> function [m] -> m | _ -> Self  // mixed → default to Self
 
@@ -145,8 +63,8 @@ let extractSignatures (sites: AccessSite list) : ActorSignature list =
             accesses
             |> List.groupBy accessSiteFieldKey
             |> List.map (fun (fieldKey, fas) ->
-                let hasR = fas |> List.exists (fun a -> not a.IsWrite)
-                let hasW = fas |> List.exists (fun a -> a.IsWrite)
+                let hasR = fas |> List.exists (fun a -> not a.Sa.Va.IsWrite)
+                let hasW = fas |> List.exists (fun a -> a.Sa.Va.IsWrite)
                 { Field = fieldKey; HasRead = hasR; HasWrite = hasW })
             |> List.sortBy (fun f -> f.Field)
 
@@ -270,30 +188,58 @@ let groupIntoProtocols (signatures: ActorSignature list) : Protocol list =
 
 
 // ═══════════════════════════════════════════════════════════════════
-// 6. FIELD ORIGIN RESOLVER
+// 6. ACCESS SITE COLLECTION — Graph-based
 // ═══════════════════════════════════════════════════════════════════
 
-/// For each field name, find the object that first declares it
-/// (highest ancestor in the chain).  Returns "(builtin)" for engine
-/// variables, "(?)" for undeclared fields.
+/// Collect all access sites for a target object's entire lineage
+/// using Graph + Select + Compute.
+let collectAccessSitesForLineage
+    (graph: Graph)
+    (targetObj: string)
+    : Set<string> * string list * AccessSiteRec list =
+
+    let chain = Graph.ancestorChain graph targetObj
+    let ancestorSet = Set.ofList chain
+    let lineageSet = Select.eval graph (Select.lineage targetObj)
+    let reachable = Select.eval graph (Select.reachableScope targetObj)
+    let selfContext = Select.eval graph (Select.selfContextScope targetObj)
+
+    let internalAccesses, externalAccesses =
+        Compute.collectScopedAccesses graph targetObj lineageSet reachable selfContext (fun _ -> true)
+
+    let toSiteRec (a: Compute.ScopedAccess) : AccessSiteRec =
+        let targetType =
+            match a.Va.TargetObj with
+            | Some obj -> obj
+            | None -> a.OwnerObject |> Option.defaultValue targetObj
+        {| Sa = a; TargetType = targetType; IsBuiltin = isBuiltinVar a.Va.Field |}
+
+    ancestorSet,
+    chain,
+    List.append
+        (internalAccesses |> List.map toSiteRec)
+        (externalAccesses |> List.map toSiteRec)
+
+// ═══════════════════════════════════════════════════════════════════
+// 7. FIELD ORIGIN RESOLVER
+// ═══════════════════════════════════════════════════════════════════
+
+/// Resolve field origins using Graph.FieldDecls.
 let resolveFieldOrigins
-    (ctx: AnalysisContext)
-    (scope: TargetScope)
+    (graph: Graph)
+    (ancestorChain: string list)
+    (lineageSet: Set<string>)
     (fieldNames: string seq)
     : Map<string, string> =
 
-    let ancestors = scope.AncestorChain
-    let lineageSet = scope.LineageSet
-
-    // field → declaring object (highest ancestor that declares it)
     let declIndex =
-        ctx.FieldDecls
+        graph.FieldDecls
         |> Seq.filter (fun fd -> lineageSet.Contains fd.DeclaredIn)
         |> Seq.groupBy (fun fd -> fd.Name)
         |> Seq.map (fun (name, decls) ->
             let declObjects = decls |> Seq.map (fun fd -> fd.DeclaredIn) |> Set.ofSeq
             let highest =
-                ancestors
+                ancestorChain
                 |> List.tryFind (fun a -> declObjects.Contains a)
                 |> Option.defaultWith (fun () -> declObjects |> Seq.head)
             name, highest)

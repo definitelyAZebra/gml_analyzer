@@ -64,6 +64,42 @@ type VarAccess = {
     SourceLine: int
 }
 
+// ── Qualified field ───────────────────────────────────────────────
+
+/// A field name optionally qualified by a ds_map key.
+/// Replaces stringly-typed "field[\"key\"]" encoding.
+[<Struct>]
+type QualifiedField =
+    | Plain of field: string
+    | Keyed of field: string * key: string
+    | Wildcard of field: string
+
+module QualifiedField =
+    /// Build from a VarAccess's Field + DsMapKey.
+    let ofAccess (field: string) (dsMapKey: string option) =
+        match dsMapKey with
+        | Some "*" -> Wildcard field
+        | Some key -> Keyed(field, key)
+        | None -> Plain field
+
+    /// Display string, e.g. "data", "data[\"Duration\"]", "data[\"*\"]".
+    let fmt (qf: QualifiedField) =
+        match qf with
+        | Plain f -> f
+        | Keyed(f, k) -> f + "[\"" + k + "\"]"
+        | Wildcard f -> f + "[\"*\"]"
+
+    /// Extract the base field name.
+    let rawField (qf: QualifiedField) =
+        match qf with Plain f | Keyed(f, _) | Wildcard f -> f
+
+    /// Parse from a display string (reverse of fmt).
+    let parse (s: string) =
+        let idx = s.IndexOf("[\"")
+        if idx < 0 then Plain s
+        elif s.EndsWith("[\"*\"]") then Wildcard s.[..idx-1]
+        else Keyed(s.[..idx-1], s.[idx+2..s.Length-3])
+
 // ── With block ────────────────────────────────────────────────────
 
 /// A with() block's target resolution result.
@@ -194,6 +230,15 @@ type ObjectCodeMap = {
     ObjectName: string
     Events: EventEntry list
 }
+
+// ── Reach reason (used by Query and Fmt) ──────────────────────────
+
+/// How a code entry was determined to be reachable from a target scope.
+type ReachReason =
+    | Direct
+    | ViaWith of string
+    | ViaEPO of string
+    | ViaCall of string list
 
 // ── Registry hints (human-annotated provenance) ──────────────────
 

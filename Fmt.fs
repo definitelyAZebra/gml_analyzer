@@ -11,7 +11,7 @@
 module GmlAnalyzer.Fmt
 
 open GmlAnalyzer.Types
-open GmlAnalyzer.Analysis
+open GmlAnalyzer.Graph
 
 
 // ═══════════════════════════════════════════════════════════════════
@@ -44,10 +44,9 @@ let eventKeywords =
        "Async"; "PreCreate"; "CleanUp"; "RoomStart"; "RoomEnd"
        "AnimationEnd"; "AnimationUpdate"; "PathEnd"; "UserEvent" |]
 
-/// Strip verbose GMS2 prefix for human-readable display:
-///   "gml_Object_o_player_Create_0"   → "o_player :: Create_0"
-///   "gml_GlobalScript_scr_loot_drop" → "scr_loot_drop"
-let fmtEntry (entryName: string) =
+/// Parse "gml_Object_o_player_Create_0" into ("o_player", "Create_0").
+/// Returns None when the entry is not a gml_Object_ entry.
+let private parseObjectEntry (entryName: string) : (string * string) option =
     if entryName.StartsWith("gml_Object_") then
         let rest  = entryName.["gml_Object_".Length..]
         let parts = rest.Split('_')
@@ -57,41 +56,33 @@ let fmtEntry (entryName: string) =
                 splitAt <- i
         let objPart   = parts.[0..splitAt-1] |> String.concat "_"
         let eventPart = parts.[splitAt..]    |> String.concat "_"
-        $"{objPart} :: {eventPart}"
-    elif entryName.StartsWith("gml_GlobalScript_") then
-        entryName.["gml_GlobalScript_".Length..]
-    elif entryName.StartsWith("gml_Script_") then
-        entryName.["gml_Script_".Length..]
-    else entryName
+        Some (objPart, eventPart)
+    else None
+
+/// Strip verbose GMS2 prefix for human-readable display:
+///   "gml_Object_o_player_Create_0"   → "o_player :: Create_0"
+///   "gml_GlobalScript_scr_loot_drop" → "scr_loot_drop"
+let fmtEntry (entryName: string) =
+    match parseObjectEntry entryName with
+    | Some (objPart, eventPart) -> $"{objPart} :: {eventPart}"
+    | None ->
+        if entryName.StartsWith("gml_GlobalScript_") then
+            entryName.["gml_GlobalScript_".Length..]
+        elif entryName.StartsWith("gml_Script_") then
+            entryName.["gml_Script_".Length..]
+        else entryName
 
 /// Extract the event suffix from a code entry name.
 ///   "gml_Object_o_player_Create_0" → "Create_0"
 ///   "gml_GlobalScript_scr_foo"     → ""
 let eventSuffix (entryName: string) =
-    if entryName.StartsWith("gml_Object_") then
-        let rest  = entryName.["gml_Object_".Length..]
-        let parts = rest.Split('_')
-        let mutable splitAt = parts.Length - 1
-        for i in 1 .. parts.Length - 1 do
-            if Array.contains parts.[i] eventKeywords then
-                splitAt <- i
-        parts.[splitAt..] |> String.concat "_"
-    else ""
+    parseObjectEntry entryName |> Option.map snd |> Option.defaultValue ""
 
 /// Extract the object name from a code entry name.
 ///   "gml_Object_o_player_Create_0" → Some "o_player"
 ///   "gml_GlobalScript_scr_foo"     → None
 let extractObjName (entryName: string) : string option =
-    if entryName.StartsWith("gml_Object_") then
-        let rest  = entryName.["gml_Object_".Length..]
-        let parts = rest.Split('_')
-        let mutable splitAt = parts.Length - 1
-        for i in 1 .. parts.Length - 1 do
-            if Array.contains parts.[i] eventKeywords then
-                splitAt <- i
-        if splitAt > 0 then Some (parts.[0..splitAt-1] |> String.concat "_")
-        else None
-    else None
+    parseObjectEntry entryName |> Option.map fst
 
 
 /// Format entry context: "entry_display  (owner [event])".
@@ -101,42 +92,6 @@ let fmtEntryCtx (entryName: string) (ownerObj: string option) (eventName: string
     let owner = ownerObj |> Option.defaultValue "?"
     let ev = eventName |> Option.map (fun e -> $" [{e}]") |> Option.defaultValue ""
     $"{fmtEntry entryName}  ({owner}{ev})"
-
-/// Relative path prefix from the output file to `output/CodeEntries/`.
-/// When non-empty, fmtSourceRef emits markdown links instead of plain text.
-/// Set by Program.fs when --md is used.
-let mutable gmlRefPath = ""
-
-/// Whether the current output is markdown format.
-let mutable isMd = false
-
-/// Markdown heading level 1.
-let fmtH1 (s: string) = if isMd then $"# {s}" else $"═══ {s} ═══"
-/// Markdown heading level 2.
-let fmtH2 (s: string) = if isMd then $"## {s}" else $"── {s} ──"
-/// Markdown heading level 3, or 2-space indent in plain text.
-let fmtH3 (s: string) = if isMd then $"### {s}" else $"  {s}"
-/// Markdown bullet item with `- ` prefix, or plain `  ` prefix.
-let fmtItem (s: string) = if isMd then $"- {s}" else $"  {s}"
-/// Markdown sub-bullet with `  - ` prefix, or plain `    ` prefix.
-let fmtSubItem (s: string) = if isMd then $"  - {s}" else $"    {s}"
-/// Markdown sub-sub-bullet with `    - ` prefix, or plain `      ` prefix.
-let fmtSubSubItem (s: string) = if isMd then $"    - {s}" else $"      {s}"
-/// Bold label in md, or 2-space indent in plain text.
-let fmtLabel (s: string) = if isMd then $"**{s}**" else $"  {s}"
-/// Metadata line: bullet in md, no indent in plain text.
-let fmtMeta (s: string) = if isMd then $"- {s}" else s
-
-/// Format a source reference: "script_name:42" or "o_obj :: Event_0:42".
-/// Returns empty string when SourceLine is 0 (unknown).
-/// When gmlRefPath is set, emits a markdown link to the GML source file.
-let fmtSourceRef (codeEntryName: string) (sourceLine: int) =
-    if sourceLine <= 0 then ""
-    elif gmlRefPath.Length > 0 then
-        let display = $"{fmtEntry codeEntryName}:{sourceLine}"
-        let target = $"{gmlRefPath}{codeEntryName}.gml#L{sourceLine}"
-        $" ([{display}]({target}))"
-    else $" ({fmtEntry codeEntryName}:{sourceLine})"
 
 
 // ═══════════════════════════════════════════════════════════════════
@@ -156,31 +111,7 @@ let fmtReach (r: ReachReason) (isExternal: bool) : string =
         if chain.Length = 1 then $"\u2190 {immediate}"
         else $"\u2190 {immediate} \u2190 \u2026 \u2190 {chain |> List.last |> fmtEntry}"
 
-/// Format reach reason for internal refs (legacy format with brackets).
-let fmtReachInternal (r: ReachReason) =
-    match r with
-    | Direct      -> ""
-    | ViaWith obj -> $"  [with({obj})]"
-    | ViaEPO  obj -> $"  [epo({obj})]"
-    | ViaCall chain ->
-        let immediate = chain |> List.head |> fmtEntry
-        if chain.Length = 1 then $"  [\u2190 {immediate}]"
-        else
-            let root = chain |> List.last |> fmtEntry
-            $"  [\u2190 {immediate} \u2190 \u2026 \u2190 {root}]"
 
-/// Format reach reason for external refs (legacy format with brackets).
-let fmtReachExternal (r: ReachReason) =
-    match r with
-    | Direct      -> "  [direct]"
-    | ViaWith obj -> $"  [with({obj})]"
-    | ViaEPO  obj -> $"  [epo({obj})]"
-    | ViaCall chain ->
-        let immediate = chain |> List.head |> fmtEntry
-        if chain.Length = 1 then $"  [call \u2190 {immediate}]"
-        else
-            let root = chain |> List.last |> fmtEntry
-            $"  [call \u2190 {immediate} \u2190 \u2026 \u2190 {root}]"
 
 
 // ═══════════════════════════════════════════════════════════════════
@@ -225,7 +156,7 @@ let private maxReturnDisplay = 8
 
 /// Build provenance annotation lines for a write expression.
 /// Tries registry hints first, then falls back to return summary.
-let buildProvenance (ctx: AnalysisContext) (exprOpt: string option) : string list =
+let buildProvenance (graph: Graph) (exprOpt: string option) : string list =
     match exprOpt with
     | None -> []
     | Some expr ->
@@ -239,8 +170,8 @@ let buildProvenance (ctx: AnalysisContext) (exprOpt: string option) : string lis
                     elif calleeName.StartsWith("gml_Script_") then calleeName.["gml_Script_".Length..]
                     else calleeName
                 let hintOpt =
-                    ctx.RegistryHints.TryFind baseName
-                    |> Option.orElse (ctx.RegistryHints.TryFind calleeName)
+                    graph.RegistryHints.TryFind baseName
+                    |> Option.orElse (graph.RegistryHints.TryFind calleeName)
                 match hintOpt with
                 | None -> None
                 | Some hint ->
@@ -269,19 +200,13 @@ let buildProvenance (ctx: AnalysisContext) (exprOpt: string option) : string lis
             match tryExtractCallee expr with
             | None -> []
             | Some calleeName ->
-                match resolveCallee ctx.EntryIndex calleeName with
+                match Graph.resolveCallee graph.Entries calleeName with
                 | None -> []
                 | Some resolved ->
-                    match ctx.ScriptReturnIndex.TryFind resolved with
+                    match graph.ScriptReturnIndex.TryFind resolved with
                     | None | Some [] -> []
                     | Some retExprs ->
                         [ for e in retExprs |> List.truncate maxReturnDisplay ->
                             $"\u21aa returns: {sanitizeStr e}"
                           if retExprs.Length > maxReturnDisplay then
                             yield $"\u21aa ... +{retExprs.Length - maxReturnDisplay} more" ]
-
-/// Format provenance with a custom indent prefix.
-/// Legacy wrapper used by Query.fs formatReport.
-let fmtWriteProvenance (ctx: AnalysisContext) (indent: string) (exprOpt: string option) : string list =
-    buildProvenance ctx exprOpt
-    |> List.map (fun line -> indent + line)
