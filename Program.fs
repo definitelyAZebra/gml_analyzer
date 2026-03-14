@@ -26,7 +26,6 @@ let main argv =
         eprintfn "  callers <script>"
         eprintfn "  field-writes <field>"
         eprintfn "  effective-events <obj>"
-        eprintfn "  access-view <obj>"
         eprintfn "  query-global <var>"
         eprintfn "  diff-objects <obj1> <obj2>"
         eprintfn "  protocols <obj>"

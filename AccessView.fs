@@ -113,6 +113,4 @@ let buildAccessViewForTargets
     |> Seq.toList
     |> List.sortBy (fun a -> a.TargetObject, a.CodeEntry)
 
-/// Convenience wrapper: scans lineageSet and uses it for internal classification.
-let buildAccessView (graph: Graph) (_targetObject: string) (lineageSet: Set<string>) =
-    buildAccessViewForTargets graph lineageSet lineageSet
+

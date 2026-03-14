@@ -148,16 +148,6 @@ let analyzeFields (graph: Graph) (targetObject: string) (chain: string list) (li
 // ── formatFieldSummary / formatContracts / formatCallers / formatFieldWrites: all moved to HtmlView ───
 
 // ═══════════════════════════════════════════════════════════════════
-// 6. QUERY: access-view — unified lineage reference view
-// ═══════════════════════════════════════════════════════════════════
-//
-// Replaces the former with-consumers, ancestor-dispatchers, and
-// event-perform-cross commands.  All three were thin projections of
-// the same AccessView.buildAccessView result.
-
-/// Format the complete access view as readable text.
-/// Groups accesses by mechanism: with(), DotAccess, EPO, AncestorCheck.
-// ═══════════════════════════════════════════════════════════════════
 // 10. (GlobalAccess types + formatGlobalAccesses removed — now in HtmlView)
 // ═══════════════════════════════════════════════════════════════════
 

@@ -135,12 +135,6 @@ let private dispatch (_serverData: ServerData) (graph: Graph) (parts: string lis
         let events, euNodes = analyzeEffectiveEvents graph objectName chain
         respondHtml "effective_events" objectName (renderEffectiveEvents objectName chain events euNodes)
 
-    | "access-view" :: objectName :: _ ->
-        requireObject graph objectName
-        let lineage = Select.eval graph (Select.lineage objectName)
-        let accesses = buildAccessView graph objectName lineage
-        respondHtml "access_view" objectName (renderAccessView objectName lineage accesses)
-
     | "protocols" :: objectName :: _ ->
         requireObject graph objectName
         respondHtml "protocols" objectName (renderProtocols objectName (analyzeProtocols graph objectName))
@@ -217,8 +211,13 @@ let private dispatch (_serverData: ServerData) (graph: Graph) (parts: string lis
     | "ping" :: _ ->
         respond "pong"
 
-    | "set-output-dir" :: path :: _ ->
-        if path = "" || path = "default" || path = "temp" then
+    | "set-output-dir" :: pathParts ->
+        let path = String.concat " " pathParts
+        if path = "" then
+            match !outputDir with
+            | None -> respond "Output directory: (default temp folder)"
+            | Some d -> respond $"Output directory: {d}"
+        elif path = "default" || path = "temp" then
             outputDir := None
             respond "Output directory reset to default temp folder."
         else
@@ -229,33 +228,106 @@ let private dispatch (_serverData: ServerData) (graph: Graph) (parts: string lis
             with ex ->
                 respondError $"Cannot create output directory '{path}': {ex.Message}"
 
-    | "set-output-dir" :: [] ->
-        match !outputDir with
-        | None -> respond "Output directory: (default temp folder)"
-        | Some d -> respond $"Output directory: {d}"
-
     | "help" :: _ | [] ->
         respond (String.concat "\n" [
-            "Server mode commands:"
-            "  query <object> [--depth N] [--summary] [--contracts] [--external-only]"
-            "  callers <script>"
-            "  field-writes <field>"
-            "  effective-events <object>"
-            "  access-view <object>"
-            "  query-global <variable>"
-            "  diff-objects <object1> <object2>"
-            "  protocols <object>"
-            "  event-matrix <object>"
-            "  hybrid-verify <child> <parent>"
+            "Server mode commands"
+            "Each command outputs an HTML file; the response is the file path."
+            ""
+            "── Object Analysis ─────────────────────────────────────────────────────────────"
+            "  query <object> [opts]         Per-field table: where each field is written (lineage),"
+            "                                who reads it internally (within lineage), and who"
+            "                                reads/writes it externally (with() blocks, scripts)."
+            "    --summary                     Compact: field list + internal/external reader counts."
+            "    --contracts                   Fields externally consumed — the object's public API."
+            "    --external-only               Filter to fields with external access."
+            "                                  NOTE: only effective combined with --summary."
+            "    --depth N                     Limit ancestor traversal depth."
+            ""
+            "  effective-events <object>     Per-event layer table along the ancestor chain. Each"
+            "                                layer is tagged DEF (first definition), EXT (calls"
+            "                                event_inherited — extends parent), or OVR (overrides"
+            "                                without inheriting). Shows user scripts called and"
+            "                                EPO dispatches per layer. Also shows the EU dispatch"
+            "                                map: which event_user slots exist and who triggers them."
+            ""
             "  event-flow <object> [--summary]"
-            "  plan-verify <parent> <writes.txt>"
-            "  reachable-files <object1> [object2 ...]"
-            "  field-conflicts <object> [event]"
+            "                                Cross-event field dependency matrix: for each event,"
+            "                                what fields it writes (Defines) and reads (Uses), and"
+            "                                which earlier event produced each field a later event"
+            "                                consumes. Also flags fields read but never written by"
+            "                                any event (unresolved — likely set externally before"
+            "                                the event fires)."
+            ""
+            ""
+            "  protocols <object>            Implicit duck-type protocols: field clusters that are"
+            "                                read together by external consumers."
+            ""
+            "  event-matrix <object>         Compact event × script matrix across the full lineage."
+            ""
+            "── Diff & Hybrid ───────────────────────────────────────────────────────────────"
+            "  diff-objects <obj1> <obj2>    Field/event diff between two objects; highlights"
+            "                                shadowed writes (fields overridden in child Create)"
+            "                                and identity dispatch blocks (object_index guards)."
+            ""
+            "  hybrid-verify <child> <parent>"
+            "                                Contract coverage check: does the child write everything"
+            "                                that external code reads from the parent?"
+            "                                Reports: (1) MissingFields — parent's external read"
+            "                                contracts the child has not written; (2) ExtraFields —"
+            "                                fields the child writes that nobody reads on the parent;"
+            "                                (3) EpoPrerequisites — fields that must be set before"
+            "                                an EPO the child dispatches; (4) WriteFidelity —"
+            "                                Match/ExprDiffers/EventDiffers/FullDiverge per overlap"
+            "                                field; (5) DsMapTraversal — are all map keys covered;"
+            "                                (6) overall coverage ratio."
+            "                                Compare with diff-objects (symmetric peer diff) and"
+            "                                simulate-inherit (what you get per event if you inherit)."
+            ""
             "  simulate-inherit <parent> [event]"
-            "  data-sources <entry>"
-            "  set-output-dir [<path>|default]  -- set/show output directory for HTML files"
-            "  ping"
-            "  quit"
+            "                                Shows what a NEW child would get per event if it"
+            "                                called event_inherited() vs if it overrode without it."
+            "                                Use to plan CREATE/OTHER handlers for a hybrid object."
+            ""
+            "  plan-verify <parent> <spec.txt>"
+            "                                Same coverage analysis as hybrid-verify, but the child"
+            "                                is a planned spec file instead of a real object."
+            "                                Format: one field name per line. Optional event prefix:"
+            "                                'Create: field_name'. Lines starting with # are ignored."
+            ""
+            "  field-conflicts <object> [event]"
+            "                                Fields written by 2+ distinct scripts within the same"
+            "                                event; scripts ranked by call order (BFS from event"
+            "                                root), last write wins. Use to understand which Create"
+            "                                handler's value survives when multiple ancestors set"
+            "                                the same field."
+            ""
+            "── Script / Field Queries ──────────────────────────────────────────────────────"
+            "  callers <script>              Direct and transitive callers of a script."
+            ""
+            "  data-sources <entry>          For a script/event: which global.* vars it reads,"
+            "                                which self.* fields it sets, ancestor guards"
+            "                                (object_is_ancestor checks that gate its logic)."
+            "                                BFS follows BareCall edges only (same-context calls);"
+            "                                does NOT cross with() boundaries."
+            ""
+            "  field-writes <field>          Global index lookup: every object/event that writes"
+            "                                this field name anywhere in the codebase."
+            "                                NOTE: 'query --external-only' already shows external"
+            "                                writes TO a specific object's fields; field-writes is"
+            "                                for cross-object discovery (e.g. who sets can_equip)."
+            ""
+            "  query-global <variable>       All read and write sites of a global.* variable."
+            ""
+            "── File / Scope ────────────────────────────────────────────────────────────────"
+            "  reachable-files <obj...>      Priority-ordered GML file list for these objects:"
+            "                                (1) Direct — own events; (2) CalledScripts — BFS via"
+            "                                Call edges; (3) ExternalActors — code that accesses"
+            "                                these objects via with() or event_perform_object()."
+            ""
+            "── Utility ─────────────────────────────────────────────────────────────────────"
+            "  set-output-dir [<path>|default]  Set/show HTML output directory (default: temp)."
+            "  ping                             Liveness check → 'pong'."
+            "  quit                             Exit server."
         ])
 
     | cmd :: _ ->
