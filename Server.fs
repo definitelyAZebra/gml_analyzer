@@ -23,6 +23,9 @@ open GmlAnalyzer.HtmlView
 
 let private sentinel = "---END---"
 
+/// Session-level output directory override (None = use system temp).
+let private outputDir : string option ref = ref None
+
 /// Write output lines then the sentinel.
 let private respond (text: string) =
     Console.Out.Write(text)
@@ -30,9 +33,10 @@ let private respond (text: string) =
     Console.Out.WriteLine(sentinel)
     Console.Out.Flush()
 
-/// Write HTML to a temp file and respond with the file path.
-let private respondHtml (prefix: string) (html: string) =
-    let path = writeHtml prefix html
+/// Write HTML to a file and respond with the file path.
+/// subject identifies the primary analysis target and is embedded in the filename.
+let private respondHtml (prefix: string) (subject: string) (html: string) =
+    let path = writeHtml prefix subject !outputDir html
     respond path
 
 let private respondError (msg: string) =
@@ -63,14 +67,14 @@ let private dispatch (_serverData: ServerData) (graph: Graph) (parts: string lis
             |> Option.orElse (if graph.Entries.ContainsKey queryName then Some queryName else None)
         match resolvedTarget with
         | None ->
-            respondHtml "callers" (renderCallers queryName false [] [])
+            respondHtml "callers" queryName (renderCallers queryName false [] [])
         | Some target ->
             let directSet = Select.eval graph (Select.directCallers target)
             let transitiveSet = Select.eval graph (Diff(Select.allCallers target, From target))
             let mkEntry name =
                 let ow, ev = Graph.resolveEntryInfo graph name
                 {| Entry = name; Owner = ow; Event = ev |}
-            respondHtml "callers" (renderCallers target true
+            respondHtml "callers" target (renderCallers target true
                 (directSet |> Set.toList |> List.map mkEntry)
                 (transitiveSet |> Set.toList |> List.map mkEntry))
 
@@ -80,7 +84,7 @@ let private dispatch (_serverData: ServerData) (graph: Graph) (parts: string lis
             |> Map.tryFind fieldName
             |> Option.defaultValue []
             |> List.sortBy fst
-        respondHtml "field_writes" (renderFieldWrites graph fieldName writes graph.EntryOwner)
+        respondHtml "field_writes" fieldName (renderFieldWrites graph fieldName writes graph.EntryOwner)
 
     | "query-global" :: varName :: _ ->
         let collect (index: Map<string, (string * VarAccess) list>) =
@@ -97,7 +101,7 @@ let private dispatch (_serverData: ServerData) (graph: Graph) (parts: string lis
                             Access = va |})
             |> List.sortBy (fun a -> a.Entry)
         let accesses = collect graph.FieldReadIndex @ collect graph.FieldWriteIndex
-        respondHtml "global" (renderGlobalAccesses varName accesses)
+        respondHtml "global" varName (renderGlobalAccesses varName accesses)
 
     | "query" :: objectName :: rest ->
         let mutable maxDepth = Int32.MaxValue
@@ -120,32 +124,32 @@ let private dispatch (_serverData: ServerData) (graph: Graph) (parts: string lis
         let chain = Graph.ancestorChain graph objectName
         let lineageSet = Select.eval graph (Select.lineage objectName)
         let fields, intRefs, extRefs = analyzeFields graph objectName chain lineageSet maxDepth
-        if summary then respondHtml "summary" (renderFieldSummary objectName chain lineageSet.Count fields intRefs extRefs extOnly)
-        elif contracts then respondHtml "contracts" (renderContracts objectName lineageSet intRefs extRefs)
+        if summary then respondHtml "summary" objectName (renderFieldSummary objectName chain lineageSet.Count fields intRefs extRefs extOnly)
+        elif contracts then respondHtml "contracts" objectName (renderContracts objectName lineageSet intRefs extRefs)
         else
-            respondHtml "query" (renderQuery graph objectName chain lineageSet.Count fields intRefs extRefs)
+            respondHtml "query" objectName (renderQuery graph objectName chain lineageSet.Count fields intRefs extRefs)
 
     | "effective-events" :: objectName :: _ ->
         requireObject graph objectName
         let chain = Graph.ancestorChain graph objectName
         let events, euNodes = analyzeEffectiveEvents graph objectName chain
-        respondHtml "effective_events" (renderEffectiveEvents objectName chain events euNodes)
+        respondHtml "effective_events" objectName (renderEffectiveEvents objectName chain events euNodes)
 
     | "access-view" :: objectName :: _ ->
         requireObject graph objectName
         let lineage = Select.eval graph (Select.lineage objectName)
         let accesses = buildAccessView graph objectName lineage
-        respondHtml "access_view" (renderAccessView objectName lineage accesses)
+        respondHtml "access_view" objectName (renderAccessView objectName lineage accesses)
 
     | "protocols" :: objectName :: _ ->
         requireObject graph objectName
-        respondHtml "protocols" (renderProtocols objectName (analyzeProtocols graph objectName))
+        respondHtml "protocols" objectName (renderProtocols objectName (analyzeProtocols graph objectName))
 
     | "event-matrix" :: objectName :: _ ->
         requireObject graph objectName
         let chain = Graph.ancestorChain graph objectName
         let events = analyzeEventProtocol graph objectName chain
-        respondHtml "event_matrix" (renderEventProtocol objectName chain events)
+        respondHtml "event_matrix" objectName (renderEventProtocol objectName chain events)
 
     | "diff-objects" :: obj1 :: obj2 :: _ ->
         requireObject graph obj1
@@ -158,31 +162,32 @@ let private dispatch (_serverData: ServerData) (graph: Graph) (parts: string lis
         let idd = detectIdentityDispatches graph obj1 obj2
         let fldView = {| OnlyIn1 = fld.OnlyIn1; OnlyIn2 = fld.OnlyIn2
                          ValueDiffs = fld.ValueDiffs; CommonCount = fld.CommonCount |}
-        respondHtml "diff" (renderDiffObjects obj1 obj2 anc fldView evt act dsp idd)
+        respondHtml "diff" $"{obj1}_vs_{obj2}" (renderDiffObjects obj1 obj2 anc fldView evt act dsp idd)
 
     | "data-sources" :: entryName :: _ ->
         let r = analyzeDataSources graph entryName
-        respondHtml "data_sources" (renderDataSources r.TargetEntry r.GlobalReads r.SelfWrites r.AncestorGuards)
+        respondHtml "data_sources" entryName (renderDataSources r.TargetEntry r.GlobalReads r.SelfWrites r.AncestorGuards)
 
     | "reachable-files" :: objNames when not objNames.IsEmpty ->
         for o in objNames do
             if not (graph.Objects.ContainsKey o) then
                 failwith $"Object '{o}' not found."
         let r = analyzeReachableFiles graph objNames
-        respondHtml "reachable_files" (renderReachableFiles r.TargetObjects r.Direct r.CalledScripts r.ExternalActors)
+        let subject = objNames |> String.concat "_"
+        respondHtml "reachable_files" subject (renderReachableFiles r.TargetObjects r.Direct r.CalledScripts r.ExternalActors)
 
     | "event-flow" :: objectName :: rest ->
         requireObject graph objectName
         let summary = rest |> List.contains "--summary"
         let chain = Graph.ancestorChain graph objectName
         let events, deps, unresolved = analyzeEventFlow graph objectName chain
-        respondHtml "event_flow" (renderEventFlow objectName chain events deps unresolved summary)
+        respondHtml "event_flow" objectName (renderEventFlow objectName chain events deps unresolved summary)
 
     | "field-conflicts" :: objectName :: rest ->
         requireObject graph objectName
         let eventFilter = rest |> List.tryHead
         let conflicts = analyzeFieldConflicts graph objectName eventFilter
-        respondHtml "field_conflicts" (renderFieldConflicts objectName eventFilter conflicts)
+        respondHtml "field_conflicts" objectName (renderFieldConflicts objectName eventFilter conflicts)
 
     | "hybrid-verify" :: childObj :: parentObj :: _ ->
         requireObject graph childObj
@@ -190,14 +195,14 @@ let private dispatch (_serverData: ServerData) (graph: Graph) (parts: string lis
         let childChain = Graph.ancestorChain graph childObj
         let parentChain = Graph.ancestorChain graph parentObj
         let r = analyzeHybridVerify graph childObj parentObj
-        respondHtml "hybrid_verify" (renderHybridVerify childObj parentObj childChain parentChain r)
+        respondHtml "hybrid_verify" $"{childObj}_vs_{parentObj}" (renderHybridVerify childObj parentObj childChain parentChain r)
 
     | "simulate-inherit" :: parentObj :: rest ->
         requireObject graph parentObj
         let eventFilter = rest |> List.tryHead
         let chain = Graph.ancestorChain graph parentObj
         let sims = analyzeSimulateInherit graph parentObj eventFilter
-        respondHtml "simulate_inherit" (renderSimulateInherit parentObj chain eventFilter sims)
+        respondHtml "simulate_inherit" parentObj (renderSimulateInherit parentObj chain eventFilter sims)
 
     | "plan-verify" :: parentObj :: specFile :: _ ->
         requireObject graph parentObj
@@ -207,10 +212,27 @@ let private dispatch (_serverData: ServerData) (graph: Graph) (parts: string lis
             let lines = File.ReadAllLines(specFile) |> Array.toList
             let parentChain = Graph.ancestorChain graph parentObj
             let r = analyzePlanVerify graph parentObj lines
-            respondHtml "plan_verify" (renderHybridVerify "(planned)" parentObj ["(planned)"] parentChain r)
+            respondHtml "plan_verify" parentObj (renderHybridVerify "(planned)" parentObj ["(planned)"] parentChain r)
 
     | "ping" :: _ ->
         respond "pong"
+
+    | "set-output-dir" :: path :: _ ->
+        if path = "" || path = "default" || path = "temp" then
+            outputDir := None
+            respond "Output directory reset to default temp folder."
+        else
+            try
+                Directory.CreateDirectory(path) |> ignore
+                outputDir := Some path
+                respond $"Output directory set to: {path}"
+            with ex ->
+                respondError $"Cannot create output directory '{path}': {ex.Message}"
+
+    | "set-output-dir" :: [] ->
+        match !outputDir with
+        | None -> respond "Output directory: (default temp folder)"
+        | Some d -> respond $"Output directory: {d}"
 
     | "help" :: _ | [] ->
         respond (String.concat "\n" [
@@ -231,6 +253,7 @@ let private dispatch (_serverData: ServerData) (graph: Graph) (parts: string lis
             "  field-conflicts <object> [event]"
             "  simulate-inherit <parent> [event]"
             "  data-sources <entry>"
+            "  set-output-dir [<path>|default]  -- set/show output directory for HTML files"
             "  ping"
             "  quit"
         ])

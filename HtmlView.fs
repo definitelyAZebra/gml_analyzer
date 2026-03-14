@@ -21,6 +21,10 @@ open GmlAnalyzer.QueryHybrid
 open GmlAnalyzer.Query
 open GmlAnalyzer.QueryDiff
 
+open AngleSharp
+open AngleSharp.Html.Parser
+open AngleSharp.Html
+
 
 // ═══════════════════════════════════════════════════════════════════
 // 1. CSS THEME (light, readable)
@@ -137,6 +141,16 @@ footer {
 // 2. PAGE WRAPPER
 // ═══════════════════════════════════════════════════════════════════
 
+/// Re-parse and re-serialize HTML with AngleSharp's PrettyMarkupFormatter,
+/// producing properly indented, human-readable output.
+let private prettyPrintHtml (html: string) : string =
+    let parser = HtmlParser()
+    let document = parser.ParseDocument(html)
+    let formatter = PrettyMarkupFormatter()
+    formatter.Indentation <- "  "
+    formatter.NewLine <- "\n"
+    document.ToHtml(formatter)
+
 /// Wrap content nodes in a complete HTML document with the light theme.
 let private wrapPage (pageTitle: string) (content: XmlNode list) : string =
     html [] [
@@ -148,18 +162,27 @@ let private wrapPage (pageTitle: string) (content: XmlNode list) : string =
         body [] content
     ]
     |> RenderView.AsString.htmlDocument
+    |> prettyPrintHtml
 
 
 // ═══════════════════════════════════════════════════════════════════
 // 3. FILE OUTPUT
 // ═══════════════════════════════════════════════════════════════════
 
-/// Write HTML content to a temp file and return the absolute path.
-let writeHtml (prefix: string) (htmlContent: string) : string =
-    let dir = Path.Combine(Path.GetTempPath(), "gml_analyzer")
+/// Sanitize a string so it is safe to use in a file name.
+let private sanitizeForFilename (s: string) : string =
+    s |> Seq.map (fun c -> if Char.IsLetterOrDigit c || c = '_' || c = '-' then c else '_') |> Seq.toArray |> System.String
+
+/// Write HTML content to a file and return the absolute path.
+/// - subject: the primary analysis target (object name, script name, etc.) — included in the filename.
+/// - outDir: optional output directory override; defaults to the system temp gml_analyzer folder.
+let writeHtml (prefix: string) (subject: string) (outDir: string option) (htmlContent: string) : string =
+    let dir = outDir |> Option.defaultWith (fun () -> Path.Combine(Path.GetTempPath(), "gml_analyzer"))
     Directory.CreateDirectory(dir) |> ignore
     let ts = DateTime.Now.ToString("yyyyMMdd_HHmmss")
-    let path = Path.Combine(dir, $"{prefix}_{ts}.html")
+    let safe = sanitizeForFilename subject
+    let filename = if safe = "" then $"{prefix}_{ts}.html" else $"{prefix}_{safe}_{ts}.html"
+    let path = Path.Combine(dir, filename)
     File.WriteAllText(path, htmlContent, Text.Encoding.UTF8)
     path
 
