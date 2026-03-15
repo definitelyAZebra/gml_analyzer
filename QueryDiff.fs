@@ -38,28 +38,6 @@ type EventDiffEntry = {
     Kind2: string
 }
 
-/// A field assignment in a new/changed event implementation.
-type EventFieldAssignment = {
-    EventName: string
-    CodeEntry: string
-    FieldName: string
-    DsMapKey: string option
-    WrittenExpr: string option
-}
-
-/// A field written by both parent (obj1) and child (obj2) in an EXT event.
-/// The child's write may shadow/override the parent's value.
-type ShadowedWriteEntry = {
-    EventName: string
-    FieldName: string
-    DsMapKey: string option
-    ParentExpr: string option
-    ChildExpr: string option
-    /// AST node of the parent's written expression.
-    ParentAst: IExpressionNode option
-    /// AST node of the child's written expression.
-    ChildAst: IExpressionNode option
-}
 
 /// Per-field entry within an actor's impact card.
 type ActorFieldEntry = {
@@ -107,22 +85,138 @@ type IdentityDispatchEntry = {
     Condition: string
 }
 
-/// Get Self writes from a specific event's code entry via Graph.
-let private getSelfWritesForEvent
-    (graph: Graph)
-    (eventMap: Map<string, EventEntry>)
-    (eventName: string)
-    : (string * VarAccess) list =
-    match eventMap.TryFind eventName with
-    | None -> []
-    | Some ev ->
-        match graph.Entries.TryFind ev.CodeEntryName with
-        | None -> []
-        | Some ce ->
-            ce.VarAccesses
-            |> List.filter (fun va -> va.IsWrite && va.Kind = Self)
-            |> List.map (fun va -> ev.CodeEntryName, va)
+// ═══════════════════════════════════════════════════════════════════
+// FIELD-CENTRIC WRITE PROFILING
+// ═══════════════════════════════════════════════════════════════════
 
+/// How a field's write set differs between two objects.
+type FieldDiffKind = New | Changed | Lost
+
+/// A single write to a field: which event, from which layer, what expression.
+type FieldWriteEntry = {
+    EventName: string
+    /// Which object's code entry produced this write (e.g. "o_inv_slot").
+    LayerSource: string
+    Expr: string option
+}
+
+/// Per-field comparison of write sets between obj1 and obj2.
+type FieldWriteProfile = {
+    /// Qualified field name, e.g. "data" or "data[\"Duration\"]"
+    QualifiedField: string
+    /// Base field name (for actor impact lookup)
+    RawField: string
+    /// DsMapKey (for actor impact lookup)
+    DsMapKey: string option
+    /// Writes from obj1
+    Writes1: FieldWriteEntry list
+    /// Writes from obj2
+    Writes2: FieldWriteEntry list
+    Kind: FieldDiffKind
+}
+
+/// Collect all Self writes from all effective event layers for an object.
+/// Adds synthetic Create_0 entries only for fields whose canonical default
+/// is non-empty and that have no actual Create_0 writes from the event scan.
+let collectObjectWrites
+    (graph: Graph)
+    (objName: string)
+    (chain: string list)
+    (fields: Query.FieldEntry list)
+    : Map<string, (string * FieldWriteEntry list)> =   // QualifiedField → (rawField, writes)
+
+    let result = Dictionary<string, string * ResizeArray<FieldWriteEntry>>()
+
+    let addWrite (qfStr: string) (rawField: string) (entry: FieldWriteEntry) =
+        match result.TryGetValue qfStr with
+        | true, (_, bag) -> bag.Add entry
+        | false, _ ->
+            let bag = ResizeArray()
+            bag.Add entry
+            result.[qfStr] <- (rawField, bag)
+
+    // 1) Self writes from all effective event layers + transitively called scripts
+    let events, _ = analyzeEffectiveEvents graph objName chain
+    for ee in events do
+        for layer in ee.Layers do
+            // BFS via BareCall edges (self-context-preserving) — same rationale as
+            // analyzeDataSources: won't cross with() boundaries, so scripts called
+            // from inside a with-block are excluded (their self ≠ this object).
+            let reachable = Graph.bfsReachable BareCall Fwd [layer.CodeEntryName] graph
+            for entryName in reachable do
+                match graph.Entries.TryFind entryName with
+                | None -> ()
+                | Some ce ->
+                    for va in ce.VarAccesses do
+                        if va.IsWrite && va.Kind = Self && va.TargetObj.IsNone then
+                            let qf = QualifiedField.ofAccess va.Field va.DsMapKey
+                            let qfStr = QualifiedField.fmt qf
+                            addWrite qfStr va.Field { EventName = ee.EventName; LayerSource = layer.ObjectName; Expr = va.WrittenExpr }
+
+    // 2) Synthetic Create_0 for fields with canonical defaults but no actual Create_0 write
+    for fe in fields do
+        if fe.Canonical.DefaultValue <> "" then
+            let qfStr = fe.Name
+            let hasCreate0 =
+                match result.TryGetValue qfStr with
+                | true, (_, bag) -> bag |> Seq.exists (fun w -> w.EventName = "Create_0")
+                | false, _ -> false
+            if not hasCreate0 then
+                addWrite qfStr fe.Name { EventName = "Create_0"; LayerSource = fe.Canonical.DeclaredIn; Expr = Some fe.Canonical.DefaultValue }
+
+    result
+    |> Seq.map (fun kv -> kv.Key, (fst kv.Value, kv.Value |> snd |> Seq.distinctBy (fun w -> w.EventName, w.LayerSource, w.Expr) |> Seq.toList))
+    |> Map.ofSeq
+
+/// Compare two objects' write maps and classify each field.
+let diffFieldWrites
+    (writes1: Map<string, (string * FieldWriteEntry list)>)
+    (writes2: Map<string, (string * FieldWriteEntry list)>)
+    : FieldWriteProfile list =
+
+    let allFields =
+        Set.union
+            (writes1 |> Map.toSeq |> Seq.map fst |> Set.ofSeq)
+            (writes2 |> Map.toSeq |> Seq.map fst |> Set.ofSeq)
+
+    let toComparable (entries: FieldWriteEntry list) =
+        entries |> List.map (fun e -> e.EventName, e.Expr) |> List.sort
+
+    let parseKey (qfStr: string) =
+        match QualifiedField.parse qfStr with
+        | QualifiedField.Keyed(_, k) -> Some k
+        | _ -> None
+
+    let getRawField (qfStr: string) (m1: Map<string, (string * FieldWriteEntry list)>) (m2: Map<string, (string * FieldWriteEntry list)>) =
+        match m2.TryFind qfStr with
+        | Some(raw, _) -> raw
+        | None ->
+            match m1.TryFind qfStr with
+            | Some(raw, _) -> raw
+            | None -> QualifiedField.parse qfStr |> QualifiedField.rawField
+
+    allFields
+    |> Set.toList
+    |> List.choose (fun qf ->
+        let w1 = writes1 |> Map.tryFind qf |> Option.map snd |> Option.defaultValue []
+        let w2 = writes2 |> Map.tryFind qf |> Option.map snd |> Option.defaultValue []
+        let in1 = writes1.ContainsKey qf
+        let in2 = writes2.ContainsKey qf
+        match in1, in2 with
+        | true, true when toComparable w1 = toComparable w2 -> None  // Unchanged
+        | _ ->
+            let kind =
+                match in1, in2 with
+                | false, true  -> New
+                | true,  false -> Lost
+                | _            -> Changed
+            Some { QualifiedField = qf
+                   RawField = getRawField qf writes1 writes2
+                   DsMapKey = parseKey qf
+                   Writes1 = w1; Writes2 = w2; Kind = kind })
+    |> List.sortBy (fun p -> p.Kind, p.QualifiedField)
+
+/// Get Self writes from a specific event's code entry via Graph.
 
 
 // ═══════════════════════════════════════════════════════════════════
@@ -159,10 +253,14 @@ let diffAncestry (graph: Graph) (obj1: string) (obj2: string) =
 let diffFields (graph: Graph) (obj1: string) (obj2: string) =
     let chain1 = Graph.ancestorChain graph obj1
     let chain2 = Graph.ancestorChain graph obj2
-    let lineage1 = Select.eval graph (Select.lineage obj1)
+    // Use ancestor-chain-only scope for external ref collection:
+    // the diff should only consider writes that obj1/obj2 themselves
+    // can receive, not writes targeting their descendants.
+    let chainSet1 = Set.ofList chain1
+    let chainSet2 = Set.ofList chain2
     let lineage2 = Select.eval graph (Select.lineage obj2)
-    let fields1, _, extRefs1 = analyzeFields graph obj1 chain1 lineage1 Int32.MaxValue
-    let fields2, _, extRefs2 = analyzeFields graph obj2 chain2 lineage2 Int32.MaxValue
+    let fields1, _, extRefs1 = analyzeFields graph obj1 chain1 chainSet1 Int32.MaxValue
+    let fields2, _, extRefs2 = analyzeFields graph obj2 chain2 chainSet2 Int32.MaxValue
 
     let fieldMap1 = fields1 |> List.map (fun fe -> fe.Name, fe) |> Map.ofList
     let fieldMap2 = fields2 |> List.map (fun fe -> fe.Name, fe) |> Map.ofList
@@ -195,10 +293,14 @@ let diffFields (graph: Graph) (obj1: string) (obj2: string) =
        OnlyIn2 = onlyIn2 |> Seq.toList |> List.sortBy (fun fe -> fe.Name)
        ValueDiffs = valueDiffs |> Seq.toList |> List.sortBy (fun vd -> vd.FieldName)
        CommonCount = commonCount
-       ExtRefs1 = extRefs1; ExtRefs2 = extRefs2; Lineage2 = lineage2 |}
+       ExtRefs1 = extRefs1; ExtRefs2 = extRefs2; Lineage2 = lineage2
+       Fields1 = fields1; Fields2 = fields2 |}
 
-/// Event comparison + field writes in new/changed events + shadowed writes.
-let diffEvents (graph: Graph) (obj1: string) (obj2: string) =
+/// Event comparison + field-centric write profiling.
+let diffEvents
+    (graph: Graph) (obj1: string) (obj2: string)
+    (fields1: Query.FieldEntry list) (fields2: Query.FieldEntry list)
+    =
     let chain1 = Graph.ancestorChain graph obj1
     let chain2 = Graph.ancestorChain graph obj2
     let events1, _ = analyzeEffectiveEvents graph obj1 chain1
@@ -225,93 +327,30 @@ let diffEvents (graph: Graph) (obj1: string) (obj2: string) =
                 eventDiffs.Add { EventName = evName; Side = "both"; Kind1 = k1; Kind2 = k2 }
         | None, None -> ()
 
-    // New/changed event field writes for obj2
-    let newOrChangedEvents =
-        eventDiffs |> Seq.toList |> List.filter (fun ed -> ed.Side = "2" || ed.Side = "both")
-    let obj2EventMap =
-        Graph.objectEvents graph obj2
-        |> List.map (fun ev -> ev.EventName, ev) |> Map.ofList
-    let assignments =
-        newOrChangedEvents |> List.collect (fun ed ->
-            getSelfWritesForEvent graph obj2EventMap ed.EventName
-            |> List.map (fun (ceName, va) ->
-                { EventName = ed.EventName; CodeEntry = ceName; FieldName = va.Field
-                  DsMapKey = va.DsMapKey; WrittenExpr = va.WrittenExpr }))
-
-    // Lost event field writes (events only in obj1 or overridden in obj2)
-    let ee2EventMap = events2 |> List.map (fun e -> e.EventName, e) |> Map.ofList
-    let chainBrokenEvents =
-        eventDiffs |> Seq.toList |> List.filter (fun ed ->
-            if ed.Side = "1" then true
-            elif ed.Side = "both" then
-                match ee2EventMap.TryFind ed.EventName with
-                | Some ee ->
-                    match ee.Layers with
-                    | [] -> true
-                    | layers -> (List.head layers).Kind = Overrides
-                | None -> false
-            else false)
-    let obj1EventMap =
-        Graph.objectEvents graph obj1
-        |> List.map (fun ev -> ev.EventName, ev) |> Map.ofList
-    let lostAssignments =
-        chainBrokenEvents |> List.collect (fun ed ->
-            getSelfWritesForEvent graph obj1EventMap ed.EventName
-            |> List.map (fun (ceName, va) ->
-                { EventName = ed.EventName; CodeEntry = ceName; FieldName = va.Field
-                  DsMapKey = va.DsMapKey; WrittenExpr = va.WrittenExpr }))
-
-    // Shadowed writes: EXT events where both parent and child write the same field
-    let chainPreservedEvents =
-        eventDiffs |> Seq.toList |> List.filter (fun ed ->
-            ed.Side = "both" &&
-            match ee2EventMap.TryFind ed.EventName with
-            | Some ee ->
-                match ee.Layers with
-                | [] -> false
-                | layers -> (List.head layers).Kind = Extends
-            | None -> false)
-    let shadowedWrites =
-        chainPreservedEvents |> List.collect (fun ed ->
-            let obj1Writes =
-                getSelfWritesForEvent graph obj1EventMap ed.EventName
-                |> List.map (fun (_, va) -> (va.Field, va.DsMapKey), (va.WrittenExpr, va.WrittenAst))
-            let obj2Writes =
-                getSelfWritesForEvent graph obj2EventMap ed.EventName
-                |> List.map (fun (_, va) -> (va.Field, va.DsMapKey), (va.WrittenExpr, va.WrittenAst))
-            let obj2Map = obj2Writes |> Map.ofList
-            obj1Writes
-            |> List.filter (fun ((f, k), _) -> obj2Map.ContainsKey (f, k))
-            |> List.map (fun ((f, k), (parentExpr, parentAst)) ->
-                let childExpr, childAst = obj2Map.[(f, k)]
-                { EventName = ed.EventName; FieldName = f; DsMapKey = k
-                  ParentExpr = parentExpr; ChildExpr = childExpr
-                  ParentAst = parentAst; ChildAst = childAst })
-            |> List.distinctBy (fun sw -> sw.EventName, sw.FieldName, sw.DsMapKey))
+    // Field-centric write profiling: collect ALL writes from both objects, diff by field
+    let writes1 = collectObjectWrites graph obj1 chain1 fields1
+    let writes2 = collectObjectWrites graph obj2 chain2 fields2
+    let fieldWrites = diffFieldWrites writes1 writes2
 
     {| EventDiffs = eventDiffs |> Seq.toList |> List.sortBy (fun ed -> ed.EventName)
-       Assignments = assignments
-       LostAssignments = lostAssignments
-       ShadowedWrites = shadowedWrites |}
+       FieldWrites = fieldWrites |}
 
 /// By-actor impact: who gains/loses/is affected by the parent\u2192child transition.
 let diffActorImpact
     (extRefs1: Compute.ScopedAccess list)
     (extRefs2: Compute.ScopedAccess list)
-    (eventFieldAssignments: EventFieldAssignment list)
-    (valueDiffs: FieldValueDiff list)
+    (fieldWrites: FieldWriteProfile list)
     =
     let writeChangeMap = Dictionary<string * string option, Set<string>>()
     let addWriteSource field key eventName =
         let k = (field, key)
         let existing = if writeChangeMap.ContainsKey k then writeChangeMap.[k] else Set.empty
         writeChangeMap.[k] <- existing |> Set.add eventName
-    for efa in eventFieldAssignments do
-        addWriteSource efa.FieldName efa.DsMapKey efa.EventName
-    for vd in valueDiffs do
-        addWriteSource vd.FieldName None "Create_0"
-    let changedFields = writeChangeMap.Keys |> Seq.map fst |> Set.ofSeq
-    let valueDiffMap = valueDiffs |> List.map (fun vd -> vd.FieldName, vd) |> Map.ofList
+    for p in fieldWrites do
+        for w in p.Writes1 do addWriteSource p.RawField p.DsMapKey w.EventName
+        for w in p.Writes2 do addWriteSource p.RawField p.DsMapKey w.EventName
+    let changedFields = fieldWrites |> List.map (fun p -> p.RawField) |> Set.ofList
+    let profileMap = fieldWrites |> List.map (fun p -> p.QualifiedField, p) |> Map.ofList
 
     let actorEntries1 = extRefs1 |> List.map (fun r -> r.EntryName) |> Set.ofList
     let actorEntries2 = extRefs2 |> List.map (fun r -> r.EntryName) |> Set.ofList
@@ -340,10 +379,10 @@ let diffActorImpact
     let gainedActors = buildActorList extRefs2 gainedActorSet
     let lostActors   = buildActorList extRefs1 lostActorSet
 
-    // Affected actors: common actors that touch changed fields
-    let actorHits = Dictionary<string * string option, ResizeArray<string * bool * Set<string>>>()
+    // Affected actors: common actors that READ changed fields
+    let actorHits = Dictionary<string * string option, ResizeArray<string * Set<string>>>()
     for ref_ in extRefs2 do
-        if changedFields.Contains ref_.Va.Field && commonActorSet.Contains ref_.EntryName then
+        if not ref_.Va.IsWrite && changedFields.Contains ref_.Va.Field && commonActorSet.Contains ref_.EntryName then
             let actorKey = (ref_.EntryName, ref_.OwnerObject)
             if not (actorHits.ContainsKey actorKey) then
                 actorHits.[actorKey] <- ResizeArray()
@@ -364,14 +403,16 @@ let diffActorImpact
                         |> Set.ofSeq
                     qfStr, allSrc
             if not sources.IsEmpty then
-                actorHits.[actorKey].Add (qualField, ref_.Va.IsWrite, sources)
+                actorHits.[actorKey].Add (qualField, sources)
 
-    let annotateSource rawField (src: string) =
+    let annotateSource qf (src: string) =
         if src = "Create_0" then
-            match valueDiffMap.TryFind rawField with
-            | Some vd ->
-                let v1 = if vd.DefaultValue1 <> "" then sanitizeStr vd.DefaultValue1 else "(unset)"
-                let v2 = if vd.DefaultValue2 <> "" then sanitizeStr vd.DefaultValue2 else "(unset)"
+            match profileMap.TryFind qf with
+            | Some p ->
+                let expr1 = p.Writes1 |> List.tryFind (fun w -> w.EventName = "Create_0") |> Option.bind (fun w -> w.Expr)
+                let expr2 = p.Writes2 |> List.tryFind (fun w -> w.EventName = "Create_0") |> Option.bind (fun w -> w.Expr)
+                let v1 = match expr1 with Some e when e <> "" -> sanitizeStr e | _ -> "(unset)"
+                let v2 = match expr2 with Some e when e <> "" -> sanitizeStr e | _ -> "(unset)"
                 let arrow = "\u2192"
                 "Create_0 (value: " + v1 + " " + arrow + " " + v2 + ")"
             | None -> src
@@ -383,19 +424,15 @@ let diffActorImpact
             let ce, owner = kv.Key
             let fields =
                 kv.Value |> Seq.toList
-                |> List.groupBy (fun (qf, _, _) -> qf)
+                |> List.groupBy (fun (qf, _) -> qf)
                 |> List.map (fun (qf, hits) ->
-                    let hasR = hits |> List.exists (fun (_, w, _) -> not w)
-                    let hasW = hits |> List.exists (fun (_, w, _) -> w)
-                    let mode = match hasR, hasW with true, true -> "RW" | true, false -> "R" | false, true -> "W" | _ -> "?"
-                    let rawField = QualifiedField.rawField (QualifiedField.parse qf)
                     let srcs =
                         hits
-                        |> List.collect (fun (_, _, s) -> s |> Set.toList)
+                        |> List.collect (fun (_, s) -> s |> Set.toList)
                         |> List.distinct
-                        |> List.map (annotateSource rawField)
+                        |> List.map (annotateSource qf)
                         |> List.sort
-                    { QualifiedField = qf; AccessMode = mode; WriteSources = srcs })
+                    { QualifiedField = qf; AccessMode = "R"; WriteSources = srcs })
                 |> List.sortBy (fun f -> f.QualifiedField)
             { CodeEntry = ce; OwnerObject = owner; Fields = fields })
         |> Seq.toList
@@ -437,6 +474,12 @@ let detectIdentityDispatches (graph: Graph) (obj1: string) (obj2: string) =
     let resolveComparedTo (raw: string) =
         match Map.tryFind raw objIndexToName with Some name -> name | None -> raw
 
+    // Only consider identity dispatches comparing against objects
+    // in the ancestor chains of obj1/obj2 (the subjects of the diff).
+    let chain1 = Graph.ancestorChain graph obj1
+    let chain2 = Graph.ancestorChain graph obj2
+    let relevantObjects = Set.union (Set.ofList chain1) (Set.ofList chain2)
+
     let allReachable =
         Select.eval graph (Select.Join(Select.reachableScope obj1, Select.reachableScope obj2))
 
@@ -453,9 +496,11 @@ let detectIdentityDispatches (graph: Graph) (obj1: string) (obj2: string) =
                     if m.Success then
                         let compared = if m.Groups.[1].Success then m.Groups.[1].Value else m.Groups.[2].Value
                         let resolved = resolveComparedTo compared
-                        let owner, evName = Graph.resolveEntryInfo graph entryName
-                        Some { CodeEntry = entryName; OwnerObject = owner; EventName = evName
-                               ComparedTo = resolved; SourceLine = va.SourceLine; Condition = cond }
+                        if relevantObjects.Contains resolved then
+                            let owner, evName = Graph.resolveEntryInfo graph entryName
+                            Some { CodeEntry = entryName; OwnerObject = owner; EventName = evName
+                                   ComparedTo = resolved; SourceLine = va.SourceLine; Condition = cond }
+                        else None
                     else None)))
     |> List.distinctBy (fun d -> d.CodeEntry, d.ComparedTo)
     |> List.sortBy (fun d -> d.ComparedTo, d.CodeEntry)

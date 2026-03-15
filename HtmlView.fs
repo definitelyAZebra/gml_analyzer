@@ -134,6 +134,35 @@ footer {
   color: var(--text-muted);
   font-size: 0.75rem;
 }
+code {
+  font-family: "Cascadia Code", "Fira Code", "JetBrains Mono", monospace;
+  font-size: 0.82rem;
+  color: var(--code-text);
+  background: var(--bg-alt);
+  padding: 0.1rem 0.3rem;
+  border-radius: 3px;
+}
+.write-group { margin-bottom: 0.35rem; }
+.write-group:last-child { margin-bottom: 0; }
+.write-group .event-label {
+  font-weight: 600;
+  font-size: 0.82rem;
+  color: var(--text);
+}
+.write-group .layer-src {
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  font-style: italic;
+}
+.write-group ul {
+  list-style: none;
+  margin: 0;
+  padding-left: 1rem;
+}
+.write-group ul li {
+  font-size: 0.85rem;
+  line-height: 1.4;
+}
 """
 
 
@@ -1585,9 +1614,7 @@ let renderDiffObjects
     (fld: {| OnlyIn1: Query.FieldEntry list; OnlyIn2: Query.FieldEntry list
              ValueDiffs: QueryDiff.FieldValueDiff list; CommonCount: int |})
     (evt: {| EventDiffs: QueryDiff.EventDiffEntry list
-             Assignments: QueryDiff.EventFieldAssignment list
-             LostAssignments: QueryDiff.EventFieldAssignment list
-             ShadowedWrites: QueryDiff.ShadowedWriteEntry list |})
+             FieldWrites: QueryDiff.FieldWriteProfile list |})
     (act: {| Gained: QueryDiff.ActorImpactEntry list
              Lost: QueryDiff.ActorImpactEntry list
              Affected: QueryDiff.ActorImpactEntry list |})
@@ -1632,12 +1659,11 @@ let renderDiffObjects
         else [
             yield h3 [] [ str $"Only in {label}" ]
             yield table [] [
-                thead [] [ tr [] [ th [] [ str "Field" ]; th [] [ str "Declared in" ]; th [] [ str "Default" ] ] ]
+                thead [] [ tr [] [ th [] [ str "Field" ]; th [] [ str "Default" ] ] ]
                 tbody [] [
                     for fe in fields do
                         yield tr [] [
                             td [ _class "entry" ] [ str fe.Name ]
-                            td [] [ str fe.Canonical.DeclaredIn ]
                             td [ _class "meta" ] [ str (sanitizeStr fe.Canonical.DefaultValue) ]
                         ]
                 ]
@@ -1654,19 +1680,16 @@ let renderDiffObjects
             yield table [] [
                 thead [] [ tr [] [
                     th [] [ str "Field" ]
-                    th [] [ str $"Declared ({obj1})" ]
                     th [] [ str $"Value ({obj1})" ]
-                    th [] [ str $"Declared ({obj2})" ]
                     th [] [ str $"Value ({obj2})" ]
                 ] ]
                 tbody [] [
                     for vd in fld.ValueDiffs do
+                        let fmtVal v = let s = sanitizeStr v in if s = "" then "(unset)" else s
                         yield tr [] [
                             td [ _class "entry" ] [ str vd.FieldName ]
-                            td [] [ str vd.DeclaredIn1 ]
-                            td [ _class "meta" ] [ str (sanitizeStr vd.DefaultValue1) ]
-                            td [] [ str vd.DeclaredIn2 ]
-                            td [ _class "meta" ] [ str (sanitizeStr vd.DefaultValue2) ]
+                            td [ _class "meta" ] [ str (fmtVal vd.DefaultValue1) ]
+                            td [ _class "meta" ] [ str (fmtVal vd.DefaultValue2) ]
                         ]
                 ]
             ]
@@ -1701,72 +1724,64 @@ let renderDiffObjects
             ]
         ]
 
-    // ── §3b Event field writes (new/changed) ─────────────────────
-    let fmtAssignments (label: string) (items: QueryDiff.EventFieldAssignment list) =
-        if items.IsEmpty then []
-        else [
-            yield h3 [] [ str label ]
-            yield table [] [
-                thead [] [ tr [] [
-                    th [] [ str "Event" ]; th [] [ str "Code entry" ]
-                    th [] [ str "Field" ]; th [] [ str "Key" ]; th [] [ str "Expression" ]
-                ] ]
-                tbody [] [
-                    for a in items do
-                        yield tr [] [
-                            td [ _class "entry" ] [ str a.EventName ]
-                            td [ _class "entry" ] [ str a.CodeEntry ]
-                            td [] [ str a.FieldName ]
-                            td [ _class "meta" ] [ str (a.DsMapKey |> Option.defaultValue "\u2014") ]
-                            td [ _class "meta" ] [ str (a.WrittenExpr |> Option.map sanitizeStr |> Option.defaultValue "\u2014") ]
-                        ]
-                ]
-            ]
-        ]
-
-    let newWritesSection = fmtAssignments $"New/changed event writes ({obj2})" evt.Assignments
-    let lostWritesSection = fmtAssignments $"Lost event writes ({obj1})" evt.LostAssignments
-
-    // ── §3c Shadowed writes ──────────────────────────────────────
-    let shadowedSection =
-        if evt.ShadowedWrites.IsEmpty then []
+    // ── §3b Field write profiles (new/changed/lost) ────────────
+    let fieldWriteProfileSection =
+        if evt.FieldWrites.IsEmpty then []
         else
-            let realShadows = evt.ShadowedWrites |> List.filter (fun sw -> not (AstCompare.astEqualOpt sw.ParentAst sw.ChildAst))
-            let noopShadows = evt.ShadowedWrites |> List.filter (fun sw -> AstCompare.astEqualOpt sw.ParentAst sw.ChildAst)
-            [
-                yield h3 [] [ str "Shadowed writes (EXT events)" ]
-                if not realShadows.IsEmpty then
-                    yield h4 [] [ str "Real shadows (different expression)" ]
-                    yield table [] [
-                        thead [] [ tr [] [
-                            th [] [ str "Event" ]; th [] [ str "Field" ]; th [] [ str "Key" ]
-                            th [] [ str "Parent expr" ]; th [] [ str "Child expr" ]
-                        ] ]
-                        tbody [] [
-                            for sw in realShadows do
-                                yield tr [] [
-                                    td [ _class "entry" ] [ str sw.EventName ]
-                                    td [] [ str sw.FieldName ]
-                                    td [ _class "meta" ] [ str (sw.DsMapKey |> Option.defaultValue "\u2014") ]
-                                    td [ _class "meta" ] [ str (sw.ParentExpr |> Option.map sanitizeStr |> Option.defaultValue "\u2014") ]
-                                    td [ _class "meta" ] [ str (sw.ChildExpr |> Option.map sanitizeStr |> Option.defaultValue "\u2014") ]
+            /// Render a write list as grouped-by-event blocks with code-formatted expressions.
+            let renderWrites (writes: QueryDiff.FieldWriteEntry list) : XmlNode list =
+                if writes.IsEmpty then [ str "\u2014" ]
+                else
+                    let grouped = writes |> List.groupBy (fun w -> w.EventName)
+                    [
+                        for evName, evWrites in grouped do
+                            yield div [ _class "write-group" ] [
+                                yield span [ _class "event-label" ] [ str evName ]
+                                yield ul [] [
+                                    for w in evWrites do
+                                        yield li [] [
+                                            match w.Expr with
+                                            | Some e -> yield code [] [ str (sanitizeStr e) ]
+                                            | None -> yield span [ _class "meta" ] [ str "(no expr)" ]
+                                            yield str " "
+                                            yield span [ _class "layer-src" ] [ str w.LayerSource ]
+                                        ]
                                 ]
-                        ]
+                            ]
                     ]
-                if not noopShadows.IsEmpty then
-                    yield h4 [] [ str $"Noop shadows (AST identical) \u2014 {noopShadows.Length} entries" ]
+
+            let byKind = evt.FieldWrites |> List.groupBy (fun p -> p.Kind)
+            let kindOrder = function QueryDiff.New -> 0 | QueryDiff.Changed -> 1 | QueryDiff.Lost -> 2
+            let sortedKinds = byKind |> List.sortBy (fun (k, _) -> kindOrder k)
+
+            [
+                for kind, profiles in sortedKinds do
+                    let kindLabel =
+                        match kind with
+                        | QueryDiff.New     -> $"New field writes (only in {obj2})"
+                        | QueryDiff.Changed -> "Changed field writes"
+                        | QueryDiff.Lost    -> $"Lost field writes (only in {obj1})"
+                    yield h3 [] [ str $"{kindLabel} ({profiles.Length})" ]
                     yield table [] [
                         thead [] [ tr [] [
-                            th [] [ str "Event" ]; th [] [ str "Field" ]; th [] [ str "Key" ]
-                            th [] [ str "Expression" ]
+                            yield th [] [ str "Field" ]
+                            match kind with
+                            | QueryDiff.New  -> yield th [] [ str $"Writes ({obj2})" ]
+                            | QueryDiff.Lost -> yield th [] [ str $"Writes ({obj1})" ]
+                            | QueryDiff.Changed ->
+                                yield th [] [ str $"Writes ({obj1})" ]
+                                yield th [] [ str $"Writes ({obj2})" ]
                         ] ]
                         tbody [] [
-                            for sw in noopShadows do
+                            for p in profiles do
                                 yield tr [] [
-                                    td [ _class "entry" ] [ str sw.EventName ]
-                                    td [] [ str sw.FieldName ]
-                                    td [ _class "meta" ] [ str (sw.DsMapKey |> Option.defaultValue "\u2014") ]
-                                    td [ _class "meta" ] [ str (sw.ParentExpr |> Option.map sanitizeStr |> Option.defaultValue "\u2014") ]
+                                    yield td [ _class "entry" ] [ str p.QualifiedField ]
+                                    match kind with
+                                    | QueryDiff.New  -> yield td [] (renderWrites p.Writes2)
+                                    | QueryDiff.Lost -> yield td [] (renderWrites p.Writes1)
+                                    | QueryDiff.Changed ->
+                                        yield td [] (renderWrites p.Writes1)
+                                        yield td [] (renderWrites p.Writes2)
                                 ]
                         ]
                     ]
@@ -1785,7 +1800,6 @@ let renderDiffObjects
                         thead [] [
                             tr [] [
                                 yield th [] [ str "Field" ]
-                                yield th [] [ str "Mode" ]
                                 if showSources then
                                     yield th [] [ str "Write sources" ]
                             ]
@@ -1794,7 +1808,6 @@ let renderDiffObjects
                             for f in actor.Fields do
                                 yield tr [] [
                                     yield td [ _class "entry" ] [ str f.QualifiedField ]
-                                    yield td [] [ str f.AccessMode ]
                                     if showSources then
                                         yield td [ _class "meta" ] [ str (f.WriteSources |> String.concat ", ") ]
                                 ]
@@ -1870,9 +1883,7 @@ let renderDiffObjects
         yield! onlyIn2Section
         yield! valueDiffSection
         yield! eventDiffSection
-        yield! newWritesSection
-        yield! lostWritesSection
-        yield! shadowedSection
+        yield! fieldWriteProfileSection
         yield! gainedActorSection
         yield! lostActorSection
         yield! affectedActorSection

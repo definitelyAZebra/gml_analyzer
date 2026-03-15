@@ -112,5 +112,3 @@ let buildAccessViewForTargets
     |> Seq.distinctBy (fun a -> a.CodeEntry, a.Mechanism, a.Detail)
     |> Seq.toList
     |> List.sortBy (fun a -> a.TargetObject, a.CodeEntry)
-
-

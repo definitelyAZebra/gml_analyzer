@@ -150,8 +150,8 @@ let private dispatch (_serverData: ServerData) (graph: Graph) (parts: string lis
         requireObject graph obj2
         let anc = diffAncestry graph obj1 obj2
         let fld = diffFields graph obj1 obj2
-        let evt = diffEvents graph obj1 obj2
-        let act = diffActorImpact fld.ExtRefs1 fld.ExtRefs2 evt.Assignments fld.ValueDiffs
+        let evt = diffEvents graph obj1 obj2 fld.Fields1 fld.Fields2
+        let act = diffActorImpact fld.ExtRefs1 fld.ExtRefs2 evt.FieldWrites
         let dsp = diffDispatches graph anc.Gained anc.Lost fld.Lineage2
         let idd = detectIdentityDispatches graph obj1 obj2
         let fldView = {| OnlyIn1 = fld.OnlyIn1; OnlyIn2 = fld.OnlyIn2
